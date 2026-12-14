@@ -1,0 +1,203 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  identity-vault bootstrap for one vault account: GitHub Actions OIDC trust, the deploy role that
+  GitHub Actions assumes, and the execution role that CloudFormation uses for the vault's stacks.
+  An account admin deploys this by hand, once per account. The pipeline can never change it.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, prod]
+    Description: Which vault account this is. Both trust only workflow runs on the main branch.
+  GitHubRepository:
+    Type: String
+    Default: dimagi/identity-vault
+    AllowedPattern: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+    Description: The only repository whose workflows may assume the deploy role.
+  SourceImageAccountId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[0-9]{12}$"
+    Description: >-
+      prod only: the vault-staging account ID. Prod deploys copy the image digest that ran in
+      staging from staging's ECR into prod's, so the prod deploy role may read staging's
+      identity-vault repositories.
+
+Rules:
+  ProdCopiesFromStaging:
+    RuleCondition: !Equals [!Ref Environment, prod]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SourceImageAccountId, ""]]
+        AssertDescription: prod needs SourceImageAccountId (the vault-staging account ID).
+
+Conditions:
+  CopiesImages: !Not [!Equals [!Ref SourceImageAccountId, ""]]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      Tags:
+        - {Key: project, Value: identity-vault}
+        - {Key: environment, Value: !Ref Environment}
+
+  # Assumed by GitHub Actions. It can only hand templates to CloudFormation (which runs them as
+  # ExecutionRole) and push images; it can't create resources itself, delete stacks, or touch this
+  # bootstrap stack.
+  #
+  # Trust is the main branch in both accounts, as for connect-id: the dimagi org's GitHub plan
+  # doesn't offer deployment environments, and a job-level `environment:` would change the token's
+  # subject. What reaches main is governed by the repository's rulesets.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: identity-vault-github-deploy
+      Description: Assumed by GitHub Actions in the identity-vault repository to deploy its stacks.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubRepository}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: deploy-vault-stacks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CreateChangeSetsOnlyAsTheExecutionRole
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/identity-vault-*/*"
+                Condition:
+                  ArnEquals:
+                    "cloudformation:RoleArn": !GetAtt ExecutionRole.Arn
+              - Sid: RunAndWatchVaultStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:ListChangeSets
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/identity-vault-*/*"
+              - Sid: ReadTemplates
+                Effect: Allow
+                Action:
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:GetTemplateSummary
+                Resource: "*"
+              - Sid: HandTemplatesToTheExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": cloudformation.amazonaws.com
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PushAndReadOwnImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:DescribeImages
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/identity-vault*"
+              - !If
+                - CopiesImages
+                - Sid: ReadStagingImages
+                  Effect: Allow
+                  Action:
+                    - ecr:BatchCheckLayerAvailability
+                    - ecr:BatchGetImage
+                    - ecr:GetDownloadUrlForLayer
+                    - ecr:DescribeImages
+                  Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${SourceImageAccountId}:repository/identity-vault*"
+                - !Ref AWS::NoValue
+              - Sid: NeverTheBootstrapStack
+                Effect: Deny
+                Action: cloudformation:*
+                Resource: !Ref AWS::StackId
+      Tags:
+        - {Key: project, Value: identity-vault}
+        - {Key: environment, Value: !Ref Environment}
+
+  # Assumed by CloudFormation to create the vault's resources from the repository's templates.
+  # First pass: administrator access, minus the guardrails below. The vault's threat model decides
+  # how far to narrow it (for example a permissions boundary on the roles it creates).
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: identity-vault-cfn-exec
+      Description: Assumed by CloudFormation to create and update the identity-vault stacks.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess"
+      Policies:
+        - PolicyName: guardrails
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LeaveTheBootstrapAlone
+                Effect: Deny
+                NotAction:
+                  - iam:Get*
+                  - iam:List*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/identity-vault-github-deploy"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/identity-vault-cfn-exec"
+                  - !Ref GitHubOidcProvider
+              - Sid: NoLongLivedCredentials
+                Effect: Deny
+                Action:
+                  - iam:CreateUser
+                  - iam:CreateAccessKey
+                  - iam:CreateLoginProfile
+                Resource: "*"
+              - Sid: NoNewWaysIn
+                Effect: Deny
+                Action:
+                  - iam:CreateOpenIDConnectProvider
+                  - iam:CreateSAMLProvider
+                  - iam:AddClientIDToOpenIDConnectProvider
+                  - iam:UpdateOpenIDConnectProviderThumbprint
+                Resource: "*"
+      Tags:
+        - {Key: project, Value: identity-vault}
+        - {Key: environment, Value: !Ref Environment}
+
+Outputs:
+  DeployRoleArn:
+    Description: The role GitHub Actions assumes (aws-actions/configure-aws-credentials role-to-assume).
+    Value: !GetAtt DeployRole.Arn
+  ExecutionRoleArn:
+    Description: The role CloudFormation runs the vault's stacks as (--role-arn).
+    Value: !GetAtt ExecutionRole.Arn
+  GitHubOidcProviderArn:
+    Value: !Ref GitHubOidcProvider
