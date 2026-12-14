@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Tests, coverage and tooling caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# Local configuration and secrets: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+local_settings.py
+
+# Deployment build output
+.aws-sam/
+cdk.out/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
