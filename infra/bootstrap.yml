@@ -153,9 +153,9 @@ Resources:
   # Assumed by CloudFormation to create the vault's resources from the repository's templates.
   # First pass: administrator access, minus the guardrails in ExecutionRoleGuardrails. Those bind
   # this role's own calls only. A template can still create a role without them and act through
-  # it, so until a permissions boundary is required on every role this role creates, anything
-  # merged to main is effectively an administrator in the account. The vault's threat model decides
-  # the boundary; it must exist before the core stack creates its first role.
+  # it, so anything merged to main is effectively an administrator in the account. The vault's
+  # threat model accepts that for the proof of concept: code review on main and alerts on IAM
+  # changes stand in for a permissions boundary, which is on its hardening list.
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
