@@ -2,36 +2,45 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   identity-vault bootstrap for one vault account: GitHub Actions OIDC trust, the deploy role that
   GitHub Actions assumes, and the execution role that CloudFormation uses for the vault's stacks.
-  An account admin deploys this by hand, once per account. The pipeline can never change it.
+  An account admin deploys this by hand, once per account; the deploy role can't change it. See
+  infra/README.md for what the execution role's guardrails do and don't cover.
 
 Parameters:
   Environment:
     Type: String
     AllowedValues: [staging, prod]
-    Description: Which vault account this is. Both trust only workflow runs on the main branch.
-  GitHubRepository:
-    Type: String
-    Default: dimagi/identity-vault
-    AllowedPattern: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
-    Description: The only repository whose workflows may assume the deploy role.
+    Description: Which vault account this stack is in.
   SourceImageAccountId:
     Type: String
     Default: ""
     AllowedPattern: "^$|^[0-9]{12}$"
     Description: >-
-      prod only: the vault-staging account ID. Prod deploys copy the image digest that ran in
-      staging from staging's ECR into prod's, so the prod deploy role may read staging's
-      identity-vault repositories.
+      Required in prod, empty in staging: the vault-staging account ID. Prod deploys copy the image
+      digest that ran in staging from staging's ECR into prod's, so the prod deploy role may read
+      staging's identity-vault repositories.
 
 Rules:
-  ProdCopiesFromStaging:
+  ProdNamesStaging:
     RuleCondition: !Equals [!Ref Environment, prod]
     Assertions:
       - Assert: !Not [!Equals [!Ref SourceImageAccountId, ""]]
         AssertDescription: prod needs SourceImageAccountId (the vault-staging account ID).
+  StagingNamesNothing:
+    RuleCondition: !Equals [!Ref Environment, staging]
+    Assertions:
+      - Assert: !Equals [!Ref SourceImageAccountId, ""]
+        AssertDescription: staging copies no images; leave SourceImageAccountId empty.
+
+Mappings:
+  GitHub:
+    Trust:
+      # The OIDC subject of a workflow run on main in dimagi/identity-vault. The repository uses
+      # GitHub's immutable subject format, owner@owner-id/repo@repo-id, which survives renames and
+      # transfers. To check it: gh api repos/dimagi/identity-vault/actions/oidc/customization/sub
+      MainBranchSubject: "repo:dimagi@94514/identity-vault@1496752834:ref:refs/heads/main"
 
 Conditions:
-  CopiesImages: !Not [!Equals [!Ref SourceImageAccountId, ""]]
+  IsProd: !Equals [!Ref Environment, prod]
 
 Resources:
   GitHubOidcProvider:
@@ -47,9 +56,9 @@ Resources:
   # ExecutionRole) and push images; it can't create resources itself, delete stacks, or touch this
   # bootstrap stack.
   #
-  # Trust is the main branch in both accounts, as for connect-id: the dimagi org's GitHub plan
-  # doesn't offer deployment environments, and a job-level `environment:` would change the token's
-  # subject. What reaches main is governed by the repository's rulesets.
+  # Both accounts trust any workflow run on main. The dimagi org's GitHub plan has no deployment
+  # environments to narrow that with, so the repository's rules decide which workflows may request
+  # an OIDC token (infra/README.md).
   DeployRole:
     Type: AWS::IAM::Role
     Properties:
@@ -66,7 +75,7 @@ Resources:
             Condition:
               StringEquals:
                 "token.actions.githubusercontent.com:aud": sts.amazonaws.com
-                "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubRepository}:ref:refs/heads/main"
+                "token.actions.githubusercontent.com:sub": !FindInMap [GitHub, Trust, MainBranchSubject]
       Policies:
         - PolicyName: deploy-vault-stacks
           PolicyDocument:
@@ -91,7 +100,7 @@ Resources:
                   - cloudformation:DescribeStackResources
                   - cloudformation:GetTemplate
                 Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/identity-vault-*/*"
-              - Sid: ReadTemplates
+              - Sid: ValidateTemplates
                 Effect: Allow
                 Action:
                   - cloudformation:ValidateTemplate
@@ -120,8 +129,10 @@ Resources:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:DescribeImages
                 Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/identity-vault*"
+              # Half of the cross-account copy. Staging's ECR repositories also need a repository
+              # policy that lets this role pull; that belongs with the repositories, not here.
               - !If
-                - CopiesImages
+                - IsProd
                 - Sid: ReadStagingImages
                   Effect: Allow
                   Action:
@@ -131,7 +142,7 @@ Resources:
                     - ecr:DescribeImages
                   Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${SourceImageAccountId}:repository/identity-vault*"
                 - !Ref AWS::NoValue
-              - Sid: NeverTheBootstrapStack
+              - Sid: DenyBootstrapStackChanges
                 Effect: Deny
                 Action: cloudformation:*
                 Resource: !Ref AWS::StackId
@@ -140,8 +151,11 @@ Resources:
         - {Key: environment, Value: !Ref Environment}
 
   # Assumed by CloudFormation to create the vault's resources from the repository's templates.
-  # First pass: administrator access, minus the guardrails below. The vault's threat model decides
-  # how far to narrow it (for example a permissions boundary on the roles it creates).
+  # First pass: administrator access, minus the guardrails in ExecutionRoleGuardrails. Those bind
+  # this role's own calls only. A template can still create a role without them and act through
+  # it, so until a permissions boundary is required on every role this role creates, anything
+  # merged to main is effectively an administrator in the account. The vault's threat model decides
+  # the boundary; it must exist before the core stack creates its first role.
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -159,38 +173,48 @@ Resources:
                 "aws:SourceAccount": !Ref AWS::AccountId
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess"
-      Policies:
-        - PolicyName: guardrails
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: LeaveTheBootstrapAlone
-                Effect: Deny
-                NotAction:
-                  - iam:Get*
-                  - iam:List*
-                Resource:
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/identity-vault-github-deploy"
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/identity-vault-cfn-exec"
-                  - !Ref GitHubOidcProvider
-              - Sid: NoLongLivedCredentials
-                Effect: Deny
-                Action:
-                  - iam:CreateUser
-                  - iam:CreateAccessKey
-                  - iam:CreateLoginProfile
-                Resource: "*"
-              - Sid: NoNewWaysIn
-                Effect: Deny
-                Action:
-                  - iam:CreateOpenIDConnectProvider
-                  - iam:CreateSAMLProvider
-                  - iam:AddClientIDToOpenIDConnectProvider
-                  - iam:UpdateOpenIDConnectProviderThumbprint
-                Resource: "*"
       Tags:
         - {Key: project, Value: identity-vault}
         - {Key: environment, Value: !Ref Environment}
+
+  # A separate resource, so it can name both roles by reference: inline on ExecutionRole, a
+  # reference to DeployRole would be a circular dependency.
+  ExecutionRoleGuardrails:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ExecutionRole
+      PolicyName: guardrails
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyBootstrapIdentityChanges
+            Effect: Deny
+            NotAction:
+              - iam:Get*
+              - iam:List*
+            Resource:
+              - !GetAtt DeployRole.Arn
+              - !GetAtt ExecutionRole.Arn
+              - !Ref GitHubOidcProvider
+          - Sid: DenyBootstrapStackChanges
+            Effect: Deny
+            Action: cloudformation:*
+            Resource: !Ref AWS::StackId
+          - Sid: DenyLongLivedCredentials
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+            Resource: "*"
+          - Sid: DenyNewIdentityProviders
+            Effect: Deny
+            Action:
+              - iam:CreateOpenIDConnectProvider
+              - iam:CreateSAMLProvider
+              - iam:AddClientIDToOpenIDConnectProvider
+              - iam:UpdateOpenIDConnectProviderThumbprint
+            Resource: "*"
 
 Outputs:
   DeployRoleArn:
