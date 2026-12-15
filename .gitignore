@@ -26,6 +26,8 @@ htmlcov/
 *.pem
 *.key
 local_settings.py
+# The local key provider's keys (identity_vault/keys/local.py): generated, never committed
+.local-keys/
 
 # Deployment build output
 .aws-sam/
