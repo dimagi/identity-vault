@@ -7,14 +7,18 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from identity_vault.config import load
 from identity_vault.keys import (
+    KMS_RSAES_OAEP_SHA_256,
     DecryptFailed,
+    InvalidKeyInput,
     KeyProviderError,
+    UnavailableProvider,
     UnknownKey,
-    canonical_context,
     encryption_context,
+    get_provider,
 )
-from identity_vault.keys.local import KMS_RSAES_OAEP_SHA_256, LocalKeyProvider
+from identity_vault.keys.local import LocalKeyProvider, canonical_context
 
 VAULT_ID = "vlt_" + "a" * 26
 OTHER_VAULT_ID = "vlt_" + "b" * 26
@@ -61,7 +65,7 @@ def test_a_racing_create_keeps_whichever_landed_first(provider, tmp_path):
 
 
 def test_a_malformed_vault_id_is_refused(provider):
-    with pytest.raises(KeyProviderError):
+    with pytest.raises(InvalidKeyInput):
         provider.create_vault_keys("vlt_not-a-vault")
 
 
@@ -141,9 +145,26 @@ def test_keys_are_used_only_for_their_kind(provider, ids):
 
 @pytest.mark.parametrize("context", [{}, {"vault_id": ""}, {"vault_id": 1}])
 def test_an_empty_or_malformed_context_is_refused(context):
-    with pytest.raises(KeyProviderError):
+    with pytest.raises(InvalidKeyInput):
         canonical_context(context)
 
 
 def test_the_canonical_context_is_order_free():
     assert canonical_context({"b": "2", "a": "1"}) == canonical_context({"a": "1", "b": "2"}) == b'{"a":"1","b":"2"}'
+
+
+def test_the_kms_provider_is_not_built_yet():
+    deployed = load(
+        {
+            "VAULT_ENVIRONMENT": "staging",
+            **{name: "x" for name in ("VAULT_DB_HOST", "VAULT_DB_NAME", "VAULT_DB_USER", "VAULT_DB_PASSWORD")},
+            "VAULT_DB_PORT": "5432",
+            "VAULT_DB_SSLROOTCERT": "/ca.pem",
+            "VAULT_INBOX_QUEUE": "i",
+            "VAULT_OUTBOX_QUEUE": "o",
+            "VAULT_LOG_BUCKET": "b",
+        }
+    )
+    with pytest.raises(UnavailableProvider):
+        get_provider(deployed)
+    assert issubclass(UnavailableProvider, KeyProviderError)

@@ -26,7 +26,7 @@ dev = [
 package = false
 
 [tool.pytest.ini_options]
-DJANGO_SETTINGS_MODULE = "identity_vault.settings"
+DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "--strict-markers"
@@ -40,8 +40,9 @@ target-version = "py313"
 extend-exclude = ["identity_vault/core/migrations"]
 
 [tool.ruff.lint]
-# T20: no print(). Vault code logs through the allow-list (08 §7); stdout isn't filtered.
-select = ["E", "W", "F", "I", "B", "T20"]
+# T20: no print(): vault code logs events through the allow-list (08 §7), and stdout is a count.
+# BLE: no blind `except Exception` without a stated reason.
+select = ["E", "W", "F", "I", "B", "BLE", "T20"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["T20"]

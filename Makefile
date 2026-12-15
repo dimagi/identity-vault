@@ -12,7 +12,7 @@ lint:
 
 migrations-check:
 	docker compose up -d --wait db
-	uv run python manage.py makemigrations --check --dry-run
+	VAULT_ENVIRONMENT=local uv run python manage.py makemigrations --check --dry-run
 
 check: lint migrations-check test
 
