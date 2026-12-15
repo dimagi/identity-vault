@@ -19,7 +19,9 @@ Where ECR lives is still open: the pipeline has to push an image before the serv
 the repositories may need to exist before the service stack.
 
 Once the workflow exists, every merge to `main` deploys to staging, and once staging is healthy the
-same image digest deploys to prod.
+same image digest deploys to prod. So far `.github/workflows/deploy.yml` only checks that a run on
+`main` can assume the staging deploy role. It reads the role's ARN from the repository secret
+`VAULT_STAGING_DEPLOY_ROLE_ARN`, so the account ID stays out of the repository and its logs.
 
 ## The bootstrap stack
 
