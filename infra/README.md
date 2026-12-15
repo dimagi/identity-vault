@@ -6,8 +6,7 @@ in both accounts, vault-staging and vault-prod, both in `eu-west-1`.
 Account IDs and other infrastructure identifiers stay out of this repository. Commands look them
 up from the operator's own AWS profiles instead.
 
-Each account is planned to have three stacks. Only the bootstrap stack exists so far, and the
-deploy workflow isn't written yet:
+Each account is planned to have three stacks. Only the bootstrap stack exists so far:
 
 | Stack | Template | Deployed by | Holds |
 |---|---|---|---|
@@ -18,10 +17,12 @@ deploy workflow isn't written yet:
 Where ECR lives is still open: the pipeline has to push an image before the service can start, so
 the repositories may need to exist before the service stack.
 
-Once the workflow exists, every merge to `main` deploys to staging, and once staging is healthy the
-same image digest deploys to prod. So far `.github/workflows/deploy.yml` only checks that a run on
+The plan is that every merge to `main` deploys to staging, and once staging is healthy the same
+image digest deploys to prod. So far `.github/workflows/deploy.yml` only checks that a run on
 `main` can assume the staging deploy role. It reads the role's ARN from the repository secret
-`VAULT_STAGING_DEPLOY_ROLE_ARN`, so the account ID stays out of the repository and its logs.
+`VAULT_STAGING_DEPLOY_ROLE_ARN` and masks the account ID, so the ID stays out of the repository and
+isn't printed by accident. Masking doesn't stop deliberate exposure: anyone with write access can
+push a branch whose workflow prints the secret in a form the masker doesn't recognise.
 
 ## The bootstrap stack
 
@@ -75,9 +76,13 @@ accounts. So:
 - Never request it in a workflow triggered by `pull_request_target`, `issue_comment`, `issues`,
   `workflow_run` or `schedule`. Anyone can trigger some of these on a public repository.
 - Jobs that request it run only pinned actions and the repository's own code.
+- Anyone with write access can re-run an earlier run of the deploy workflow on `main`, which gets a
+  fresh token. That's harmless while it only checks access; once it deploys, a re-run redeploys an
+  older commit without review.
 
-Narrowing the trust to the deploy workflow itself, through a customised OIDC subject, is planned
-with that workflow.
+Narrowing the trust to the deploy workflow itself is still to do. AWS matches only the token's
+`sub` and `aud`, so it has to go through a customised OIDC subject, and how that combines with
+this repository's immutable subject is still to be checked.
 
 ## Deploying the bootstrap stack
 

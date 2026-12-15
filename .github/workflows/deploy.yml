@@ -20,30 +20,36 @@ concurrency:
 jobs:
   staging-access:
     name: Check vault-staging access
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       id-token: write
     env:
       AWS_REGION: eu-west-1
       AWS_ROLE_ARN: ${{ secrets.VAULT_STAGING_DEPLOY_ROLE_ARN }}
-      AWS_ROLE_SESSION_NAME: github-${{ github.run_id }}
+      AWS_ROLE_SESSION_NAME: github-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Assume the deploy role and report who we are
         run: |
           set -euo pipefail
-          [[ -n "$AWS_ROLE_ARN" ]] || { echo "::error::VAULT_STAGING_DEPLOY_ROLE_ARN is not set"; exit 1; }
+          # Fail closed, without printing it, unless the secret is a plain IAM role ARN; the mask
+          # below depends on that shape.
+          [[ "$AWS_ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] \
+            || { echo "::error::VAULT_STAGING_DEPLOY_ROLE_ARN is not an IAM role ARN"; exit 1; }
           # Keep the account ID out of this public log, wherever it appears.
           echo "::add-mask::$(cut -d: -f5 <<< "$AWS_ROLE_ARN")"
 
           umask 077
           export AWS_WEB_IDENTITY_TOKEN_FILE="$RUNNER_TEMP/aws-oidc-token"
-          trap 'rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"' EXIT
-          curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          trap 'rm -rf "$AWS_WEB_IDENTITY_TOKEN_FILE" "$HOME/.aws/cli/cache"' EXIT
+          curl -sSf --max-time 30 --retry 3 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
-            | jq -r .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+            | jq -er .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          echo "::add-mask::$(< "$AWS_WEB_IDENTITY_TOKEN_FILE")"
 
-          # The claims the role's trust policy can match on. The token itself is never printed.
+          # The token's claims, for diagnosing a trust mismatch. AWS matches only `sub` and `aud`.
+          # The token itself is never printed.
           python3 - "$AWS_WEB_IDENTITY_TOKEN_FILE" <<'PY'
           import base64, json, sys
           payload = open(sys.argv[1]).read().strip().split(".")[1]
@@ -53,5 +59,9 @@ jobs:
               print(f"{key}: {claims.get(key)}")
           PY
 
-          # The AWS CLI assumes AWS_ROLE_ARN with the token file on its own.
-          echo "Signed in as: $(aws sts get-caller-identity --query Arn --output text | cut -d: -f6)"
+          # The AWS CLI assumes AWS_ROLE_ARN with the token file on its own. Assign before
+          # printing: a failure inside `echo "$(...)"` wouldn't stop the script.
+          caller_arn=$(aws sts get-caller-identity --query Arn --output text)
+          [[ "$caller_arn" == arn:aws:sts::*:assumed-role/identity-vault-github-deploy/"$AWS_ROLE_SESSION_NAME" ]] \
+            || { echo "::error::Signed in as an unexpected identity"; exit 1; }
+          echo "Signed in as: $(cut -d: -f6 <<< "$caller_arn")"
