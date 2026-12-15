@@ -45,10 +45,10 @@ push a branch whose workflow prints the secret in a form the masker doesn't reco
   administrator access, with guardrails that stop it changing the bootstrap roles, the OIDC
   provider or the bootstrap stack, creating IAM users or access keys, or adding identity
   providers. **The guardrails bind this role's own calls only.** A template can create a new role
-  without them and act through it, so until every role it creates must carry a permissions
-  boundary, anything merged to `main` is effectively an administrator in the account. The vault's
-  threat model decides that boundary, and it has to be in place before the core stack creates its
-  first role.
+  without them and act through it, so anything merged to `main` is effectively an administrator in
+  the account. The vault's threat model accepts that for the proof of concept: code review on
+  `main` and alerts on IAM changes stand in for a permissions boundary, which is on its hardening
+  list.
 
 Only an account admin, by hand, changes this stack.
 
