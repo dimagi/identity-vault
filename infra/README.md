@@ -1,0 +1,126 @@
+# Infrastructure
+
+Everything in the vault's AWS accounts is CloudFormation in this directory. The same templates run
+in both accounts, vault-staging and vault-prod, both in `eu-west-1`.
+
+Account IDs and other infrastructure identifiers stay out of this repository. Commands look them
+up from the operator's own AWS profiles instead.
+
+Each account is planned to have three stacks. Only the bootstrap stack exists so far, and the
+deploy workflow isn't written yet:
+
+| Stack | Template | Deployed by | Holds |
+|---|---|---|---|
+| `vault-bootstrap` | `bootstrap.yml` | An account admin, by hand | GitHub's OIDC provider, the deploy role GitHub Actions assumes, and the execution role CloudFormation uses |
+| `identity-vault-core` | not yet written | The pipeline | Network, database, queues, log bucket, roles and alarms |
+| `identity-vault-service` | not yet written | The pipeline | The ECS cluster and the worker service, with no load balancer and no listener |
+
+Where ECR lives is still open: the pipeline has to push an image before the service can start, so
+the repositories may need to exist before the service stack.
+
+Once the workflow exists, every merge to `main` deploys to staging, and once staging is healthy the
+same image digest deploys to prod.
+
+## The bootstrap stack
+
+`bootstrap.yml` creates three things:
+
+- **GitHub's OIDC provider**, so workflows get short-lived AWS credentials with no stored keys.
+- **`identity-vault-github-deploy`**, the role workflows assume. In both accounts it trusts any
+  workflow run on `main` of this repository, identified by GitHub's immutable subject (owner and
+  repository IDs), so a rename or transfer can't hand it to another repository. It can:
+  - create and run change sets on `identity-vault-*` stacks, but only as the execution role;
+  - push images to its own account's `identity-vault*` ECR repositories;
+  - in prod, read staging's repositories, to copy the image that ran there. Staging's repositories
+    also need a repository policy that lets prod's deploy role pull; that comes with the
+    repositories.
+
+  It can't create resources directly, delete stacks, or change the bootstrap stack. That doesn't
+  protect data: a change set it runs can still remove or replace resources in a vault stack, so
+  the core template must protect its data itself (deletion policies, RDS deletion protection).
+- **`identity-vault-cfn-exec`**, the role CloudFormation runs the vault's stacks as. For now it has
+  administrator access, with guardrails that stop it changing the bootstrap roles, the OIDC
+  provider or the bootstrap stack, creating IAM users or access keys, or adding identity
+  providers. **The guardrails bind this role's own calls only.** A template can create a new role
+  without them and act through it, so until every role it creates must carry a permissions
+  boundary, anything merged to `main` is effectively an administrator in the account. The vault's
+  threat model decides that boundary, and it has to be in place before the core stack creates its
+  first role.
+
+Only an account admin, by hand, changes this stack.
+
+## GitHub settings
+
+Anything on `main` can deploy, so the repository is configured to limit what reaches `main` and
+what runs there (set up 2026-12-14):
+
+- **Ruleset `main-requires-reviewed-pr`:** changes reach `main` only through pull requests, with one
+  approving review and approval of the last push. Repository admins may bypass the review when
+  merging a pull request, but can't push to `main` directly. The bypass is for the first round of
+  work, which is reviewed at checkpoints rather than per pull request; remove it once the project
+  is in steady state.
+- **Ruleset `main-no-deletion-or-force-push`:** no one, admins included, can delete `main` or
+  force-push to it.
+- **Actions:** workflow tokens are read-only by default, and workflows can't approve pull
+  requests, so a pull request can't add a workflow that approves itself.
+
+Required status checks join the first ruleset once CI exists.
+
+**Rules for workflows.** Every workflow run on `main` gets a token the deploy role accepts, in both
+accounts. So:
+
+- Only the deploy workflow, triggered by a push to `main`, may request `id-token: write`.
+- Never request it in a workflow triggered by `pull_request_target`, `issue_comment`, `issues`,
+  `workflow_run` or `schedule`. Anyone can trigger some of these on a public repository.
+- Jobs that request it run only pinned actions and the repository's own code.
+
+Narrowing the trust to the deploy workflow itself, through a customised OIDC subject, is planned
+with that workflow.
+
+## Deploying the bootstrap stack
+
+Deploy staging's first. Deploy prod's only once the deploy workflow has run against staging, so
+prod's deploy role exists only when it's needed and its permissions have been tried.
+
+Run these from the root of a clean checkout of the reviewed `main`, with an admin profile for the
+account. The commands assume profiles named `vault-staging` and `vault-prod`. Each deploy creates
+a change set, shows it, and applies it only after you've read it.
+
+```bash
+PROFILE=vault-staging           # or vault-prod
+ENVIRONMENT=staging             # or prod
+CHANGE_SET_TYPE=CREATE          # UPDATE once the stack exists
+PARAMS=(ParameterKey=Environment,ParameterValue="$ENVIRONMENT")
+# prod only: name vault-staging, whose images prod copies
+# PARAMS+=(ParameterKey=SourceImageAccountId,ParameterValue="$(aws sts get-caller-identity \
+#   --profile vault-staging --query Account --output text)")
+
+CHANGE_SET="bootstrap-$(date +%Y%m%d-%H%M%S)"
+aws cloudformation create-change-set --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap --change-set-name "$CHANGE_SET" \
+  --change-set-type "$CHANGE_SET_TYPE" --template-body file://infra/bootstrap.yml \
+  --capabilities CAPABILITY_NAMED_IAM --parameters "${PARAMS[@]}"
+aws cloudformation wait change-set-create-complete --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap --change-set-name "$CHANGE_SET"
+
+# Read the changes before applying them.
+aws cloudformation describe-change-set --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap --change-set-name "$CHANGE_SET" \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' \
+  --output table
+
+aws cloudformation execute-change-set --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap --change-set-name "$CHANGE_SET"
+aws cloudformation wait stack-create-complete --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap   # stack-update-complete for an UPDATE
+
+# After the first create only:
+aws cloudformation update-termination-protection --profile "$PROFILE" --region eu-west-1 \
+  --stack-name vault-bootstrap --enable-termination-protection
+```
+
+Check the template before deploying it:
+
+```bash
+uvx cfn-lint@1.63.0 infra/bootstrap.yml
+```
