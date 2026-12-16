@@ -8,9 +8,11 @@ logs one `selfcheck.ok` or `selfcheck.failed` event per check, then `selfcheck.d
   (`log_statement`, `log_min_error_statement`, `log_error_verbosity`; 08 §7);
 - **queues:** the inbox and outbox exist;
 - **log bucket:** it exists, with object lock enabled;
-- **local keys** (only with the local key provider): the fixed self-check vault's keys round-trip.
-  A content key sealed with KMS's OAEP parameters unwraps, and a data key unwraps only under its
-  own encryption context. The kms provider's check comes with V1b.
+- **keys:** the fixed self-check vault's keys round-trip. A content key sealed with KMS's OAEP
+  parameters unwraps, and a data key unwraps only under its own encryption context. With the local
+  provider this always runs. With the kms provider it runs only with `--keys`: the first run creates
+  two real KMS keys for the self-check vault, which is right for vault-staging (V1b's live check,
+  run as the worker role once I1a exists) but not for every production start.
 
 With `--setup-local` (local only) it first creates the queues and the bucket in the moto server.
 """
@@ -37,8 +39,8 @@ logs.register_events(
     "selfcheck.migrations_pending",
 )
 
-# A fixed, recognisable vault ID used only by this check, never by a real vault. Its keys persist in
-# the local key directory and are reused on each run.
+# A fixed, recognisable vault ID used only by this check, never by a real vault. Its keys persist
+# (in the local key directory, or in KMS with `--keys`) and are reused on each run.
 SELFCHECK_VAULT_ID = "vlt_" + "0" * 26
 EXIT_CHECK_FAILED = 1
 EXIT_REFUSED = 2
@@ -60,8 +62,11 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--setup-local", action="store_true", help="Create the moto queues and bucket first.")
+        parser.add_argument(
+            "--keys", action="store_true", help="With the kms provider, round-trip the self-check vault's keys too."
+        )
 
-    def handle(self, *args, setup_local: bool = False, **options):
+    def handle(self, *args, setup_local: bool = False, keys: bool = False, **options):
         vault_config = settings.VAULT
         if setup_local and not vault_config.is_local:
             log.error("selfcheck.refused", extra={"check": "setup_local"})
@@ -78,16 +83,19 @@ class Command(BaseCommand):
             ("outbox_queue", lambda: _check_queue(sqs_client, vault_config.outbox_queue)),
             ("log_bucket", lambda: _check_bucket(s3_client, vault_config.log_bucket)),
         ]
-        if vault_config.key_provider == "local":
-            checks.append(("local_keys", lambda: _check_local_keys(vault_config)))
+        if vault_config.key_provider == "local" or keys:
+            checks.append(("keys", lambda: _check_keys(vault_config)))
 
         failures = 0
         for name, check in checks:
             try:
                 check()
-            except Exception:
+            except Exception as error:
                 failures += 1
-                log.error("selfcheck.failed", extra={"check": name}, exc_info=True)
+                # A key service or outbox failure carries the service's error code, which says why.
+                code = getattr(error, "code", None)
+                extra = {"check": name, **({"error_code": code} if isinstance(code, str) else {})}
+                log.error("selfcheck.failed", extra=extra, exc_info=True)
             else:
                 log.info("selfcheck.ok", extra={"check": name})
         log.info("selfcheck.done", extra={"count": failures, "status": "failed" if failures else "ok"})
@@ -137,7 +145,7 @@ def _check_bucket(s3_client, name: str) -> None:
         raise SelfCheckFailed("object lock off")
 
 
-def _check_local_keys(vault_config) -> None:
+def _check_keys(vault_config) -> None:
     provider = get_provider(vault_config)
     key_ids = provider.create_vault_keys(SELFCHECK_VAULT_ID)
 
