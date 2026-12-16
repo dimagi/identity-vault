@@ -96,3 +96,11 @@ Rules for vault code:
 - **Tests that commit across connections** (races) use the `committing_db` fixture, not
   `django_db(transaction=True)`: the flush after them has to get past the vault log's TRUNCATE
   trigger.
+
+## Commits
+
+Commit messages are semantic, in commcare-connect's format: `type(scope): subject`, for example
+`feat(keys): add the kms key provider` or `fix(logs): drop unlisted extras`. The subject is
+lowercase plain words. Each commit holds one type of change, so split mixed work, and add a short
+body when the reason isn't obvious. Pull requests are merged with a merge commit, by convention
+rather than by a repository setting, so every commit lands on `main` and is reviewed on its own.
