@@ -1,0 +1,68 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateVaultKeysOnly",
+      "Effect": "Allow",
+      "Action": "kms:CreateKey",
+      "Resource": "*",
+      "Condition": {
+        "Bool": {
+          "kms:BypassPolicyLockoutSafetyCheck": "true",
+          "kms:MultiRegion": "false"
+        },
+        "StringEquals": {
+          "kms:KeyOrigin": "AWS_KMS",
+          "kms:KeySpec": ["RSA_3072", "SYMMETRIC_DEFAULT"],
+          "kms:KeyUsage": "ENCRYPT_DECRYPT"
+        }
+      }
+    },
+    {
+      "Sid": "TagWithTheKidTagOnly",
+      "Effect": "Allow",
+      "Action": "kms:TagResource",
+      "Resource": "*",
+      "Condition": {
+        "ForAllValues:StringEquals": {"aws:TagKeys": ["identity-vault:kid"]}
+      }
+    },
+    {
+      "Sid": "NameVaultKeys",
+      "Effect": "Allow",
+      "Action": "kms:CreateAlias",
+      "Resource": [
+        "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/identity-vault/*",
+        "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+      ]
+    },
+    {
+      "Sid": "ReadVaultKeys",
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:GetPublicKey", "kms:GetKeyPolicy"],
+      "Resource": "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+    },
+    {
+      "Sid": "UnwrapContentKeys",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {"kms:EncryptionAlgorithm": "RSAES_OAEP_SHA_256"}
+      }
+    },
+    {
+      "Sid": "WrapAndUnwrapDataKeys",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*",
+      "Condition": {
+        "Null": {
+          "kms:EncryptionContext:vault_id": "false",
+          "kms:EncryptionContext:vault_key": "false"
+        },
+        "ForAllValues:StringEquals": {"kms:EncryptionContextKeys": ["vault_id", "vault_key"]}
+      }
+    }
+  ]
+}
