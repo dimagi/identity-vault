@@ -1,0 +1,48 @@
+[project]
+name = "identity-vault"
+version = "0.1.0"
+description = "The isolated vault behind PersonalID Identity Services: a worker with no inbound endpoint."
+readme = "README.md"
+requires-python = "==3.13.*"
+# identity-protocols joins these when the action worker (V1c) first imports it, as a git
+# dependency pinned to a tag or commit, never a branch (D50).
+dependencies = [
+    "boto3>=1.40,<2",
+    "cryptography>=45,<47",
+    "django>=5.2.9,<5.3",
+    "jsonschema>=4.25,<5",
+    "psycopg[binary]>=3.2,<4",
+]
+
+[dependency-groups]
+dev = [
+    "moto[s3,sqs]>=5.1,<6",
+    "pytest>=8.4,<9",
+    "pytest-django>=4.11,<5",
+    "ruff>=0.14,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "allow_log_violations: the test logs unlisted fields from vault code on purpose",
+]
+
+[tool.ruff]
+line-length = 119
+target-version = "py313"
+extend-exclude = ["identity_vault/core/migrations"]
+
+[tool.ruff.lint]
+# T20: no print(): vault code logs events through the allow-list (08 §7), and stdout is a count.
+# BLE: no blind `except Exception` without a stated reason.
+select = ["E", "W", "F", "I", "B", "BLE", "T20"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20"]

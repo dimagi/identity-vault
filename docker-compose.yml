@@ -1,0 +1,71 @@
+# The vault's local harness: Postgres, the moto server for SQS and S3, and the vault itself.
+#
+#   make up      start db and moto, then run migrations and the self-check in the vault image
+#   make test    start db, then run the tests on this machine
+#
+# Everything here is local-only. The database password is a throwaway, and the AWS credentials are
+# moto's placeholders. The vault refuses AWS_ENDPOINT_URL and the local key provider anywhere but
+# the local environment (identity_vault/config.py).
+name: identity-vault
+
+services:
+  db:
+    image: postgres:17-alpine
+    # Keep statement text and row values out of PostgreSQL's own log (08 §7). The RDS parameter
+    # group sets the same (04 I1a), and `vault_selfcheck` checks them.
+    command:
+      - postgres
+      - -c
+      - log_statement=none
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
+    environment:
+      POSTGRES_DB: vault
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: vault-local-only
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "vault", "-d", "vault"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  moto:
+    image: motoserver/moto:5.1.18
+    ports:
+      - "127.0.0.1:54500:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/moto-api/')"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  vault:
+    build: .
+    environment:
+      VAULT_ENVIRONMENT: local
+      VAULT_DB_HOST: db
+      VAULT_DB_PORT: "5432"
+      VAULT_KEY_PROVIDER: local
+      VAULT_LOCAL_KEY_DIR: /keys
+      AWS_ENDPOINT_URL: http://moto:5000
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_DEFAULT_REGION: eu-west-1
+    volumes:
+      - local-keys:/keys
+    depends_on:
+      db:
+        condition: service_healthy
+      moto:
+        condition: service_healthy
+    command: ["sh", "-c", "python manage.py migrate --noinput && python manage.py vault_selfcheck --setup-local"]
+
+volumes:
+  db-data:
+  local-keys:

@@ -1,0 +1,133 @@
+"""Reads the vault's configuration from the environment, refusing unsafe combinations.
+
+The vault has three environments. `local` is a developer's machine, with the moto server standing
+in for SQS and S3 and the `local` key provider standing in for KMS. `staging` and `production` are
+the two vault accounts (D44). The configuration fails closed:
+
+- `VAULT_ENVIRONMENT` has no default, so a task definition that leaves it out doesn't start;
+- anything that only makes sense locally is refused elsewhere: the `local` key provider, and every
+  way of pointing AWS clients at another endpoint (`AWS_ENDPOINT_URL` and its per-service forms;
+  `aws.client` also ignores endpoints from AWS config files outside local);
+- outside local, the database connection requires TLS with a verified certificate.
+
+A refusal is raised as a `ConfigError` naming the setting and a fixed problem, never a value.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ENVIRONMENTS = ("local", "staging", "production")
+KEY_PROVIDERS = ("local", "kms")
+
+# Local-only defaults. The database password is the compose file's throwaway one, not a secret.
+LOCAL_DEFAULTS = {
+    "VAULT_DB_HOST": "localhost",
+    "VAULT_DB_PORT": "54329",
+    "VAULT_DB_NAME": "vault",
+    "VAULT_DB_USER": "vault",
+    "VAULT_DB_PASSWORD": "vault-local-only",
+    "VAULT_INBOX_QUEUE": "vault-inbox",
+    "VAULT_OUTBOX_QUEUE": "vault-outbox",
+    "VAULT_LOG_BUCKET": "vault-log",
+}
+DEFAULT_LOCAL_KEY_DIR = Path(__file__).resolve().parent.parent / ".local-keys"
+
+
+class ConfigError(Exception):
+    """A configuration the vault refuses to start with: a setting's name and a fixed problem.
+
+    Never a value. `entrypoint.main` logs both through the allow-list (`setting`, `problem`).
+    """
+
+    PROBLEMS = ("required", "invalid", "refused")
+
+    def __init__(self, setting: str, problem: str):
+        if problem not in self.PROBLEMS:
+            raise ValueError("unknown configuration problem")
+        self.setting = setting
+        self.problem = problem
+        super().__init__(f"{setting} {problem}")
+
+
+@dataclass(frozen=True)
+class Database:
+    host: str
+    port: int
+    name: str
+    user: str
+    password: str = field(repr=False)
+    # Outside local: `verify-full` against this CA bundle (the RDS one, carried in the image, I1b).
+    sslrootcert: Path | None = None
+
+
+@dataclass(frozen=True)
+class VaultConfig:
+    environment: str
+    database: Database
+    key_provider: str
+    local_key_dir: Path | None
+    inbox_queue: str
+    outbox_queue: str
+    log_bucket: str
+    aws_endpoint_url: str | None
+
+    @property
+    def is_local(self) -> bool:
+        return self.environment == "local"
+
+
+def load(env: Mapping[str, str]) -> VaultConfig:
+    environment = env.get("VAULT_ENVIRONMENT")
+    if not environment:
+        raise ConfigError("VAULT_ENVIRONMENT", "required")
+    if environment not in ENVIRONMENTS:
+        raise ConfigError("VAULT_ENVIRONMENT", "invalid")
+    is_local = environment == "local"
+
+    def require(name: str) -> str:
+        value = env.get(name) or (LOCAL_DEFAULTS.get(name) if is_local else None)
+        if not value:
+            raise ConfigError(name, "required")
+        return value
+
+    key_provider = env.get("VAULT_KEY_PROVIDER", "local" if is_local else "kms")
+    if key_provider not in KEY_PROVIDERS:
+        raise ConfigError("VAULT_KEY_PROVIDER", "invalid")
+    if key_provider == "local" and not is_local:
+        raise ConfigError("VAULT_KEY_PROVIDER", "refused")
+
+    # boto3 also reads AWS_ENDPOINT_URL_<SERVICE>. Pointing a deployed vault at another endpoint
+    # would send its queue, bucket and key traffic somewhere else, so only local may set any of them.
+    endpoint_names = sorted(name for name in env if name.startswith("AWS_ENDPOINT_URL") and env[name])
+    if endpoint_names and not is_local:
+        raise ConfigError(endpoint_names[0], "refused")
+
+    try:
+        port = int(require("VAULT_DB_PORT"))
+    except ValueError:
+        raise ConfigError("VAULT_DB_PORT", "invalid") from None
+
+    sslrootcert = None
+    if not is_local:
+        sslrootcert = Path(require("VAULT_DB_SSLROOTCERT"))
+
+    return VaultConfig(
+        environment=environment,
+        database=Database(
+            host=require("VAULT_DB_HOST"),
+            port=port,
+            name=require("VAULT_DB_NAME"),
+            user=require("VAULT_DB_USER"),
+            password=require("VAULT_DB_PASSWORD"),
+            sslrootcert=sslrootcert,
+        ),
+        key_provider=key_provider,
+        local_key_dir=Path(env.get("VAULT_LOCAL_KEY_DIR") or DEFAULT_LOCAL_KEY_DIR)
+        if key_provider == "local"
+        else None,
+        inbox_queue=require("VAULT_INBOX_QUEUE"),
+        outbox_queue=require("VAULT_OUTBOX_QUEUE"),
+        log_bucket=require("VAULT_LOG_BUCKET"),
+        aws_endpoint_url=env.get("AWS_ENDPOINT_URL") or None,
+    )
