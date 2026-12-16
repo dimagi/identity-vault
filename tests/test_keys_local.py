@@ -12,11 +12,14 @@ from identity_vault.keys import (
     KMS_RSAES_OAEP_SHA_256,
     DecryptFailed,
     InvalidKeyInput,
+    KeyKind,
     KeyProviderError,
+    Kid,
     UnavailableProvider,
     UnknownKey,
     encryption_context,
     get_provider,
+    parse_kid,
 )
 from identity_vault.keys.local import LocalKeyProvider, canonical_context
 
@@ -67,6 +70,25 @@ def test_a_racing_create_keeps_whichever_landed_first(provider, tmp_path):
 def test_a_malformed_vault_id_is_refused(provider):
     with pytest.raises(InvalidKeyInput):
         provider.create_vault_keys("vlt_not-a-vault")
+
+
+@pytest.mark.parametrize("kid", [f"{VAULT_ID}:t0", f"{VAULT_ID}:x1", f"{VAULT_ID}:t01", f"{VAULT_ID}:t1\n", None])
+def test_a_malformed_key_id_is_refused(provider, kid):
+    with pytest.raises(InvalidKeyInput):
+        provider.create_key(kid)
+
+
+def test_a_later_key_is_created_on_its_own(provider, ids):
+    provider.create_key(f"{VAULT_ID}:t2")
+    second = provider.transport_public_key(f"{VAULT_ID}:t2")
+    assert second != provider.transport_public_key(ids.transport)
+    provider.create_key(f"{VAULT_ID}:t2")
+    assert provider.transport_public_key(f"{VAULT_ID}:t2") == second
+
+
+def test_a_key_id_parses_into_its_parts():
+    assert parse_kid(f"{VAULT_ID}:r12") == Kid(vault_id=VAULT_ID, kind=KeyKind.AT_REST, number=12)
+    assert str(parse_kid(f"{VAULT_ID}:t3")) == f"{VAULT_ID}:t3"
 
 
 def test_the_transport_key_is_rsa_3072_spki_der(provider, ids):
