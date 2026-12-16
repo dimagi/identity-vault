@@ -28,6 +28,8 @@ COMPOSITE_ID = rf"uk-1-{UAID}-{UUID4}"
 KEY_NUMBER = r"[1-9][0-9]{0,5}"
 KID = rf"(?P<vault_id>{VAULT_ID}):(?P<kind>[tr])(?P<number>{KEY_NUMBER})"
 SHA256_HEX = r"[0-9a-f]{64}"
+# An AWS service's error code (`ThrottlingException`), or `connection` for an unreachable service.
+SERVICE_ERROR_CODE = r"[A-Za-z][A-Za-z0-9.]{0,63}"
 MODALITY = r"palm"
 
 

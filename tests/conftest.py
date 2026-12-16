@@ -3,6 +3,8 @@ import json
 import logging
 
 import pytest
+from django.db import connections
+from django.db.models.signals import post_migrate
 
 from identity_vault import logs
 
@@ -83,6 +85,30 @@ def captured_logs():
         yield CapturedLogs(stream)
     finally:
         root.removeHandler(handler)
+
+
+_LOG_TRUNCATE_TRIGGER = "ALTER TABLE core_logevent {} TRIGGER core_logevent_no_truncate"
+_RESTORE_TRIGGER_UID = "tests.restore_log_truncate_trigger"
+
+
+def _restore_log_truncate_trigger(using="default", **kwargs):
+    post_migrate.disconnect(dispatch_uid=_RESTORE_TRIGGER_UID)
+    with connections[using].cursor() as cursor:
+        cursor.execute(_LOG_TRUNCATE_TRIGGER.format("ENABLE"))
+
+
+@pytest.fixture
+def committing_db(transactional_db):
+    """A database whose writes really commit, for tests that use several connections (races).
+
+    After such a test pytest-django empties every table with TRUNCATE, which the vault log's trigger
+    refuses (migration 0002). As the table's owner, this switches that one trigger off just before
+    the flush, and back on from the flush's own `post_migrate` signal, so no other test runs without it.
+    """
+    yield
+    with connections["default"].cursor() as cursor:
+        cursor.execute(_LOG_TRUNCATE_TRIGGER.format("DISABLE"))
+    post_migrate.connect(_restore_log_truncate_trigger, dispatch_uid=_RESTORE_TRIGGER_UID, weak=False)
 
 
 @pytest.fixture

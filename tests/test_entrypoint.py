@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.support import KMS_ROLE_SETTINGS
+
 REPO = Path(__file__).resolve().parent.parent
 PASSWORD = "vault-local-only"
 STAGING = {
@@ -19,6 +21,7 @@ STAGING = {
     "VAULT_INBOX_QUEUE": "inbox",
     "VAULT_OUTBOX_QUEUE": "outbox",
     "VAULT_LOG_BUCKET": "log",
+    **KMS_ROLE_SETTINGS,
 }
 
 

@@ -12,7 +12,7 @@ from identity_vault.core.management.commands import vault_selfcheck
 
 pytestmark = pytest.mark.django_db
 
-ALL_CHECKS = ["database", "database_logging", "inbox_queue", "outbox_queue", "log_bucket", "local_keys"]
+ALL_CHECKS = ["database", "database_logging", "inbox_queue", "outbox_queue", "log_bucket", "keys"]
 
 
 @pytest.fixture
@@ -56,3 +56,37 @@ def test_setup_is_refused_outside_local(local_vault, settings):
     with pytest.raises(CommandError) as raised:
         call_command("vault_selfcheck", setup_local=True)
     assert raised.value.returncode == vault_selfcheck.EXIT_REFUSED
+
+
+@pytest.fixture
+def kms_vault(local_vault, settings, tmp_path, monkeypatch):
+    """A kms-configured vault whose provider is the local one: moto can't unwrap a content key (SP1),
+    and what is checked here is when the keys check runs, not KMS itself."""
+    from identity_vault.keys.local import LocalKeyProvider
+    from tests.support import ROLES
+
+    settings.VAULT = dataclasses.replace(settings.VAULT, key_provider="kms", local_key_dir=None, kms_roles=ROLES)
+    monkeypatch.setattr(vault_selfcheck, "get_provider", lambda vault: LocalKeyProvider(tmp_path / "keys"))
+    return settings.VAULT
+
+
+def test_with_kms_the_keys_check_runs_only_when_asked(kms_vault, captured_logs, tmp_path):
+    call_command("vault_selfcheck", setup_local=True)
+    assert "keys" not in check_results(captured_logs)
+    assert not (tmp_path / "keys").exists()
+    call_command("vault_selfcheck", keys=True)
+    assert check_results(captured_logs)["keys"] == "selfcheck.ok"
+
+
+def test_a_key_service_refusal_is_logged_with_its_code(kms_vault, captured_logs, monkeypatch):
+    from identity_vault.keys import KeyServiceError
+
+    class Refusing:
+        def create_vault_keys(self, vault_id):
+            raise KeyServiceError("AccessDeniedException")
+
+    monkeypatch.setattr(vault_selfcheck, "get_provider", lambda vault: Refusing())
+    with pytest.raises(CommandError):
+        call_command("vault_selfcheck", setup_local=True, keys=True)
+    (failed,) = [r for r in captured_logs.records if r.get("check") == "keys"]
+    assert (failed["event"], failed["error_code"]) == ("selfcheck.failed", "AccessDeniedException")

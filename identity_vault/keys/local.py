@@ -13,10 +13,8 @@ named volume in compose. Each file is created owner-only and never overwritten, 
 link from a temporary file, so two processes creating the same key end up with one.
 """
 
-import enum
 import json
 import os
-import re
 import secrets
 import tempfile
 from collections.abc import Mapping
@@ -27,30 +25,26 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from identity_vault import ids
 from identity_vault.keys import (
+    DATA_KEY_BYTES,
     KMS_RSAES_OAEP_SHA_256,
+    RSA_KEY_BITS,
     CorruptKey,
     DataKey,
     DecryptFailed,
     InvalidKeyInput,
+    KeyKind,
     KeyProvider,
     UnknownKey,
-    VaultKeyIds,
+    check_context,
+    check_entry_context,
+    parse_kid,
 )
 
-RSA_KEY_BITS = 3072
-DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
 _TAG_BYTES = 16
 _WRAP_VERSION = b"LKv1"
 _WRAPPED_LENGTH = len(_WRAP_VERSION) + _NONCE_BYTES + DATA_KEY_BYTES + _TAG_BYTES
-_KID = re.compile(ids.KID)
-
-
-class KeyKind(enum.StrEnum):
-    TRANSPORT = "t"
-    AT_REST = "r"
 
 
 def canonical_context(context: Mapping[str, str]) -> bytes:
@@ -59,11 +53,8 @@ def canonical_context(context: Mapping[str, str]) -> bytes:
     KMS matches an encryption context as an unordered set of exact string pairs. These bytes are the
     AES-GCM additional data, so a wrong, missing or extra pair fails the same way.
     """
-    pairs = list(context.items())
-    well_formed = all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in pairs)
-    if not pairs or not well_formed:
-        raise InvalidKeyInput("invalid encryption context")
-    return json.dumps(dict(pairs), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    pairs = check_context(context)
+    return json.dumps(pairs, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
 def _pack(nonce: bytes, sealed: bytes) -> bytes:
@@ -81,23 +72,19 @@ class LocalKeyProvider(KeyProvider):
     def __init__(self, directory: Path):
         self._dir = Path(directory)
 
-    def create_vault_keys(self, vault_id: str) -> VaultKeyIds:
-        if not ids.matches(ids.VAULT_ID, vault_id):
-            raise InvalidKeyInput("invalid vault id")
-        key_ids = VaultKeyIds(transport=f"{vault_id}:{KeyKind.TRANSPORT}1", at_rest=f"{vault_id}:{KeyKind.AT_REST}1")
-        transport_path = self._path(key_ids.transport, KeyKind.TRANSPORT)
-        if not transport_path.exists():
+    def create_key(self, kid: str) -> None:
+        kind = parse_kid(kid).kind
+        path = self._path(kid, kind)
+        if path.exists():
+            return
+        if kind is KeyKind.TRANSPORT:
             private = rsa.generate_private_key(public_exponent=65537, key_size=RSA_KEY_BITS)
-            self._create_once(
-                transport_path,
-                private.private_bytes(
-                    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-                ),
+            data = private.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
             )
-        at_rest_path = self._path(key_ids.at_rest, KeyKind.AT_REST)
-        if not at_rest_path.exists():
-            self._create_once(at_rest_path, secrets.token_bytes(DATA_KEY_BYTES))
-        return key_ids
+        else:
+            data = secrets.token_bytes(DATA_KEY_BYTES)
+        self._create_once(path, data)
 
     def transport_public_key(self, kid: str) -> bytes:
         return (
@@ -114,15 +101,16 @@ class LocalKeyProvider(KeyProvider):
             raise DecryptFailed() from None
 
     def generate_data_key(self, kid: str, context: Mapping[str, str]) -> DataKey:
-        aad = canonical_context(context)
+        key = self._at_rest_key(kid)
+        aad = canonical_context(check_entry_context(kid, context))
         plaintext = secrets.token_bytes(DATA_KEY_BYTES)
         nonce = secrets.token_bytes(_NONCE_BYTES)
-        sealed = AESGCM(self._at_rest_key(kid)).encrypt(nonce, plaintext, aad)
+        sealed = AESGCM(key).encrypt(nonce, plaintext, aad)
         return DataKey(plaintext=plaintext, wrapped=_pack(nonce, sealed))
 
     def decrypt_data_key(self, kid: str, wrapped: bytes, context: Mapping[str, str]) -> bytes:
-        aad = canonical_context(context)
         key = self._at_rest_key(kid)
+        aad = canonical_context(check_entry_context(kid, context))
         nonce, sealed = _unpack(wrapped)
         try:
             return AESGCM(key).decrypt(nonce, sealed, aad)
@@ -130,11 +118,14 @@ class LocalKeyProvider(KeyProvider):
             raise DecryptFailed() from None
 
     def _path(self, kid: str, kind: KeyKind) -> Path:
-        match = _KID.fullmatch(kid) if isinstance(kid, str) else None
-        if match is None or match["kind"] != kind:
+        try:
+            parsed = parse_kid(kid)
+        except InvalidKeyInput:
+            raise UnknownKey() from None
+        if parsed.kind is not kind:
             raise UnknownKey()
         suffix = ".pem" if kind is KeyKind.TRANSPORT else ".key"
-        return self._dir / f"{match['vault_id']}.{kind}{match['number']}{suffix}"
+        return self._dir / f"{parsed.vault_id}.{kind}{parsed.number}{suffix}"
 
     def _read(self, kid: str, kind: KeyKind) -> bytes:
         try:

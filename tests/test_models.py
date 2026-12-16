@@ -8,7 +8,7 @@ import pytest
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
-from identity_vault.core.models import AppendOnlyViolation, Entry, LogEvent, Vault
+from identity_vault.core.models import AppendOnlyViolation, Entry, KeyRecord, LogEvent, Vault
 
 pytestmark = pytest.mark.django_db
 
@@ -16,11 +16,14 @@ VAULT_ID = "vlt_" + "c" * 26
 UAID = "k3f9q2abcd"
 VAULT_KEY = f"uk-1-{UAID}-0f8fad5b-d9cb-469f-a165-70867728950e"
 ENROL_ID = f"uk-1-{UAID}-7c9e6679-7425-40de-944b-e07fc1f90ae7"
+AT_REST_KID = f"{VAULT_ID}:r1"
 
 
 @pytest.fixture
 def vault():
-    return Vault.objects.create(vault_id=VAULT_ID)
+    vault = Vault.objects.create(vault_id=VAULT_ID)
+    KeyRecord.objects.create(vault=vault, kid=AT_REST_KID, kind=KeyRecord.Kind.AT_REST, number=1)
+    return vault
 
 
 def active_entry(vault, **overrides) -> Entry:
@@ -36,6 +39,7 @@ def active_entry(vault, **overrides) -> Entry:
         "model_sha256": "a" * 64,
         "hand": Entry.Hand.LEFT,
         "strategy": "palm.enrol.v1",
+        "at_rest_key_id": AT_REST_KID,
         "wrapped_data_key": b"w",
         "nonce": b"n",
         "ciphertext": b"c",
@@ -140,6 +144,7 @@ def test_an_active_entry_has_no_withdrawal_times(vault):
 def test_key_material_is_all_present_or_all_gone(vault):
     # A withdrawn entry, so only this constraint applies (PostgreSQL reports the first by name).
     assert_refused(withdrawn(vault, nonce=None), "entry_key_material_together")
+    assert_refused(withdrawn(vault, at_rest_key_id=None), "entry_key_material_together")
 
 
 def test_a_withdrawn_entry_needs_its_purge_time(vault):
@@ -155,7 +160,8 @@ def test_a_pre_tombstone_has_no_enrolment(vault, extra):
 
 def test_a_pre_tombstone_with_keys_is_refused(vault):
     assert_refused(
-        pre_tombstone(vault, wrapped_data_key=b"w", nonce=b"n", ciphertext=b"c"), "entry_pre_tombstone_shape"
+        pre_tombstone(vault, at_rest_key_id=AT_REST_KID, wrapped_data_key=b"w", nonce=b"n", ciphertext=b"c"),
+        "entry_pre_tombstone_shape",
     )
 
 
@@ -165,7 +171,9 @@ def test_a_pre_tombstone_may_have_no_case(vault):
 
 def test_a_purged_entry_has_no_keys(vault):
     assert_refused(withdrawn(vault, purged_at=timezone.now()), "entry_purged_shape")
-    withdrawn(vault, purged_at=timezone.now(), wrapped_data_key=None, nonce=None, ciphertext=None).save()
+    withdrawn(
+        vault, purged_at=timezone.now(), at_rest_key_id=None, wrapped_data_key=None, nonce=None, ciphertext=None
+    ).save()
 
 
 @pytest.fixture

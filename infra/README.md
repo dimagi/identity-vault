@@ -17,6 +17,19 @@ Each account is planned to have three stacks. Only the bootstrap stack exists so
 Where ECR lives is still open: the pipeline has to push an image before the service can start, so
 the repositories may need to exist before the service stack.
 
+**Policies written ahead of their stack.** `policies/worker-kms.json` is the worker role's KMS
+permissions (V1b; 08 §5.1), for the core stack to attach through `Fn::Sub`, unchanged. The worker
+may create keys only with V1b's conditions (lockout bypass, `AWS_KMS` origin, single region, the two
+key specs), name them under `alias/identity-vault/`, and use them as the key policies allow. It may
+never schedule deletion, disable a key or change a key policy. `tests/test_infra_policies.py` pins
+the document to those conditions and to what the kms provider sends.
+
+Its statements name every key in the account (`key/*`, and `*` for creating and tagging). What limits
+the worker to vault keys, and to tagging only while it creates one, is the vault keys' own policies
+(`identity_vault/keys/policies.py`), which name the worker only on vault keys and never grant it
+`TagResource`. So any other customer-managed key in a vault account needs a key policy that doesn't
+hand its permissions to IAM, or the worker could use that key too.
+
 The plan is that every merge to `main` deploys to staging, and once staging is healthy the same
 image digest deploys to prod. So far `.github/workflows/deploy.yml` only checks that a run on
 `main` can assume the staging deploy role. It reads the role's ARN from the repository secret

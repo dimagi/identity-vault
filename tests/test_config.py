@@ -3,6 +3,7 @@
 import pytest
 
 from identity_vault.config import DEFAULT_LOCAL_KEY_DIR, ConfigError, load
+from tests.support import KMS_ROLE_SETTINGS, SSO
 
 DEPLOYED = {
     "VAULT_DB_HOST": "db.internal",
@@ -14,6 +15,7 @@ DEPLOYED = {
     "VAULT_INBOX_QUEUE": "inbox",
     "VAULT_OUTBOX_QUEUE": "outbox",
     "VAULT_LOG_BUCKET": "log",
+    **KMS_ROLE_SETTINGS,
 }
 
 
@@ -85,3 +87,35 @@ def test_unknown_values_are_invalid_and_never_echoed(env, setting):
 def test_the_database_password_is_not_in_the_repr():
     config = load({"VAULT_ENVIRONMENT": "production", **DEPLOYED})
     assert DEPLOYED["VAULT_DB_PASSWORD"] not in repr(config)
+
+
+def test_deployed_reads_the_key_policy_roles():
+    roles = load({"VAULT_ENVIRONMENT": "staging", **DEPLOYED}).kms_roles
+    assert (roles.partition, roles.account_id) == ("aws", "111122223333")
+    assert roles.worker == DEPLOYED["VAULT_KMS_WORKER_ROLE_ARN"]
+    assert roles.admin == DEPLOYED["VAULT_KMS_ADMIN_ROLE_ARN"]
+    exact = {"VAULT_KMS_ADMIN_ROLE_ARN": f"{SSO}/AWSReservedSSO_VaultAdmin_0123456789abcdef"}
+    assert load({"VAULT_ENVIRONMENT": "staging", **DEPLOYED, **exact}).kms_roles.admin.endswith("0123456789abcdef")
+    assert roles.root_user == "arn:aws:iam::111122223333:root"
+    assert load({"VAULT_ENVIRONMENT": "local"}).kms_roles is None
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("VAULT_KMS_WORKER_ROLE_ARN", ""),
+        ("VAULT_KMS_WORKER_ROLE_ARN", "arn:aws:iam::111122223333:role/identity-vault-*"),
+        ("VAULT_KMS_WORKER_ROLE_ARN", "arn:aws:iam::111122223333:user/someone"),
+        ("VAULT_KMS_OPERATOR_ROLE_ARN", "arn:aws:iam::444455556666:role/identity-vault-operator"),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", "arn:aws:iam::111122223333:role/x\n"),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", "arn:aws-cn:iam::111122223333:role/admin"),
+        # Shapes that would fix a wider admin grant into every key:
+        ("VAULT_KMS_ADMIN_ROLE_ARN", "arn:aws:iam::111122223333:role/*"),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", "arn:aws:iam::111122223333:role/AWSReservedSSO_VaultAdmin_" + "?" * 16),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", f"{SSO}/AWSReservedSSO_VaultAdmin_*"),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", f"{SSO}/AWSReservedSSO_VaultAdmin_Extra_0123456789abcdef"),
+    ],
+)
+def test_key_policy_roles_must_be_exact_roles_in_one_account(setting, value):
+    problem = "required" if not value else "invalid"
+    assert refusal({"VAULT_ENVIRONMENT": "production", **DEPLOYED, setting: value}) == (setting, problem)
