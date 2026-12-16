@@ -16,9 +16,11 @@ What is fixed here is the shape every later unit relies on:
   object-locked bucket and sets `shipped_at`, so a log write can never be lost while its change
   commits (08 §8).
 
-Every invariant is a database constraint, not a Django validator: formats come from `ids.py`, and
-choices are checked in the database too, so a value the code doesn't know can't slip past the
-constraints keyed on it.
+Invariants are database constraints, not Django validators: formats come from `ids.py`, and choices
+are checked in the database too, so a value the code doesn't know can't slip past the constraints
+keyed on it. One isn't: that an entry's at-rest key belongs to the entry's own vault, which a
+constraint can't see across the two tables. `keys.entries` refuses another vault's key, and the
+key's encryption context would refuse it anyway.
 """
 
 import uuid
@@ -165,7 +167,7 @@ _ENROLMENT_FIELDS = (
     "hand",
     "strategy",
 )
-_KEY_MATERIAL = ("wrapped_data_key", "nonce", "ciphertext")
+_KEY_MATERIAL = ("at_rest_key", "wrapped_data_key", "nonce", "ciphertext")
 _WITHDRAWAL_FIELDS = ("withdrawn_at", "purge_after", "purged_at")
 
 
@@ -198,8 +200,17 @@ class Entry(models.Model):
     hand = models.CharField(max_length=5, choices=Hand.choices, null=True, blank=True)
     strategy = models.CharField(max_length=64, null=True, blank=True)
     # The template set: AES-256-GCM under the entry's data key, with the vault key's ASCII bytes as
-    # additional data (05 §5). The data key is stored only wrapped by the at-rest key, under the
-    # encryption context {vault_id, vault_key}.
+    # additional data (05 §5; `keys.entries`). The data key is stored only wrapped by the at-rest key
+    # named here, under the encryption context {vault_id, vault_key}.
+    at_rest_key = models.ForeignKey(
+        KeyRecord,
+        on_delete=models.PROTECT,
+        to_field="kid",
+        db_column="at_rest_kid",
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     wrapped_data_key = models.BinaryField(null=True)
     nonce = models.BinaryField(null=True)
     ciphertext = models.BinaryField(null=True)
