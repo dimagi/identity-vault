@@ -10,9 +10,21 @@ the two vault accounts (D44). The configuration fails closed:
   `aws.client` also ignores endpoints from AWS config files outside local);
 - outside local, the database connection requires TLS with a verified certificate.
 
+With the `kms` key provider, the roles its key policies name (08 §5.2) come from the core stack as
+configuration: the worker's and the operator's role ARNs, exact, and the `VaultAdmin` permission
+set's role. All three must be roles in one account. Identity Center puts that role under the path
+`aws-reserved/sso.amazonaws.com/`, sometimes followed by a region, and names it
+`AWSReservedSSO_VaultAdmin_` plus 16 hex characters. The setting must have exactly that shape, with
+the suffix either given or written as 16 `?`. For example:
+`arn:aws:iam::<account>:role/aws-reserved/sso.amazonaws.com/eu-west-1/AWSReservedSSO_VaultAdmin_????????????????`.
+No other wildcard is accepted: the value becomes an `ArnLike` condition on every key's admin
+statement, which can never be changed afterwards (`keys/policies.py`). So `role/*`, or a path-less
+pattern that some other role could match, would be fixed into every key.
+
 A refusal is raised as a `ConfigError` naming the setting and a fixed problem, never a value.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +44,15 @@ LOCAL_DEFAULTS = {
     "VAULT_LOG_BUCKET": "vault-log",
 }
 DEFAULT_LOCAL_KEY_DIR = Path(__file__).resolve().parent.parent / ".local-keys"
+
+_ROLE_ARN = r"arn:(?P<partition>aws(?:-[a-z]+)*):iam::(?P<account>[0-9]{12}):role/{name}"
+ROLE_ARN = re.compile(_ROLE_ARN.replace("{name}", r"[A-Za-z0-9+=,.@_/-]{1,512}"))
+VAULT_ADMIN_ROLE = re.compile(
+    _ROLE_ARN.replace(
+        "{name}",
+        r"aws-reserved/sso\.amazonaws\.com/(?:[a-z0-9-]{1,32}/)?AWSReservedSSO_VaultAdmin_(?:[0-9a-f]{16}|\?{16})",
+    )
+)
 
 
 class ConfigError(Exception):
@@ -62,11 +83,28 @@ class Database:
 
 
 @dataclass(frozen=True)
+class KmsRoles:
+    """The principals a vault key's policy names (08 §5.2), all in the vault's own account."""
+
+    partition: str
+    account_id: str
+    worker: str
+    operator: str
+    # Identity Center's VaultAdmin role, for `ArnLike`: its exact ARN, or the suffix as 16 `?`.
+    admin: str
+
+    @property
+    def root_user(self) -> str:
+        return f"arn:{self.partition}:iam::{self.account_id}:root"
+
+
+@dataclass(frozen=True)
 class VaultConfig:
     environment: str
     database: Database
     key_provider: str
     local_key_dir: Path | None
+    kms_roles: KmsRoles | None
     inbox_queue: str
     outbox_queue: str
     log_bucket: str
@@ -112,6 +150,8 @@ def load(env: Mapping[str, str]) -> VaultConfig:
     if not is_local:
         sslrootcert = Path(require("VAULT_DB_SSLROOTCERT"))
 
+    kms_roles = _kms_roles(require) if key_provider == "kms" else None
+
     return VaultConfig(
         environment=environment,
         database=Database(
@@ -126,8 +166,35 @@ def load(env: Mapping[str, str]) -> VaultConfig:
         local_key_dir=Path(env.get("VAULT_LOCAL_KEY_DIR") or DEFAULT_LOCAL_KEY_DIR)
         if key_provider == "local"
         else None,
+        kms_roles=kms_roles,
         inbox_queue=require("VAULT_INBOX_QUEUE"),
         outbox_queue=require("VAULT_OUTBOX_QUEUE"),
         log_bucket=require("VAULT_LOG_BUCKET"),
         aws_endpoint_url=env.get("AWS_ENDPOINT_URL") or None,
+    )
+
+
+def _kms_roles(require) -> KmsRoles:
+    accounts = set()
+    arns = {}
+    for name, pattern in (
+        ("VAULT_KMS_WORKER_ROLE_ARN", ROLE_ARN),
+        ("VAULT_KMS_OPERATOR_ROLE_ARN", ROLE_ARN),
+        ("VAULT_KMS_ADMIN_ROLE_ARN", VAULT_ADMIN_ROLE),
+    ):
+        value = require(name)
+        match = pattern.fullmatch(value)
+        if match is None:
+            raise ConfigError(name, "invalid")
+        accounts.add((match["partition"], match["account"]))
+        if len(accounts) > 1:
+            raise ConfigError(name, "invalid")
+        arns[name] = value
+    ((partition, account_id),) = accounts
+    return KmsRoles(
+        partition=partition,
+        account_id=account_id,
+        worker=arns["VAULT_KMS_WORKER_ROLE_ARN"],
+        operator=arns["VAULT_KMS_OPERATOR_ROLE_ARN"],
+        admin=arns["VAULT_KMS_ADMIN_ROLE_ARN"],
     )

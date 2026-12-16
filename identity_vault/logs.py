@@ -66,6 +66,7 @@ FIELDS: dict[str, Callable[[object], bool]] = {
     "command": _pattern(r"[a-z][a-z_]{0,39}"),
     "status": _pattern(r"[a-z][a-z_]{0,19}"),
     "code": _pattern(r"[A-Z][A-Z0-9_]{0,39}"),
+    "error_code": _pattern(ids.SERVICE_ERROR_CODE),
     "check": _pattern(r"[a-z][a-z0-9_]{0,39}"),
     "setting": _pattern(r"[A-Z][A-Z0-9_]{0,39}"),
     "problem": _one_of("required", "invalid", "refused"),

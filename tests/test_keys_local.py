@@ -7,18 +7,14 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from identity_vault.config import load
 from identity_vault.keys import (
     KMS_RSAES_OAEP_SHA_256,
     DecryptFailed,
     InvalidKeyInput,
     KeyKind,
-    KeyProviderError,
     Kid,
-    UnavailableProvider,
     UnknownKey,
     encryption_context,
-    get_provider,
     parse_kid,
 )
 from identity_vault.keys.local import LocalKeyProvider, canonical_context
@@ -130,19 +126,31 @@ def test_a_data_key_round_trips_under_its_context(provider, ids):
     )
 
 
+def test_a_data_key_fails_under_another_vault_key(provider, ids):
+    data_key = provider.generate_data_key(ids.at_rest, encryption_context(VAULT_ID, VAULT_KEY))
+    with pytest.raises(DecryptFailed):
+        provider.decrypt_data_key(ids.at_rest, data_key.wrapped, encryption_context(VAULT_ID, VAULT_KEY + "x"))
+
+
 @pytest.mark.parametrize(
     "context",
     [
-        {"vault_id": VAULT_ID, "vault_key": VAULT_KEY + "x"},
         {"vault_id": OTHER_VAULT_ID, "vault_key": VAULT_KEY},
         {"vault_id": VAULT_ID},
         {"vault_id": VAULT_ID, "vault_key": VAULT_KEY, "extra": "pair"},
     ],
 )
-def test_a_data_key_fails_under_any_other_context(provider, ids, context):
+def test_a_context_the_at_rest_policy_refuses_is_refused_first(provider, ids, context):
+    # KMS's key policy would refuse these (08 §5.2), so the local provider refuses them the same way.
     data_key = provider.generate_data_key(ids.at_rest, encryption_context(VAULT_ID, VAULT_KEY))
-    with pytest.raises(DecryptFailed):
+    with pytest.raises(InvalidKeyInput):
+        provider.generate_data_key(ids.at_rest, context)
+    with pytest.raises(InvalidKeyInput):
         provider.decrypt_data_key(ids.at_rest, data_key.wrapped, context)
+
+
+def test_the_local_provider_has_no_key_reference(provider, ids):
+    assert provider.key_reference(ids.at_rest) is None
 
 
 def test_a_tampered_wrapped_key_fails(provider, ids):
@@ -173,20 +181,3 @@ def test_an_empty_or_malformed_context_is_refused(context):
 
 def test_the_canonical_context_is_order_free():
     assert canonical_context({"b": "2", "a": "1"}) == canonical_context({"a": "1", "b": "2"}) == b'{"a":"1","b":"2"}'
-
-
-def test_the_kms_provider_is_not_built_yet():
-    deployed = load(
-        {
-            "VAULT_ENVIRONMENT": "staging",
-            **{name: "x" for name in ("VAULT_DB_HOST", "VAULT_DB_NAME", "VAULT_DB_USER", "VAULT_DB_PASSWORD")},
-            "VAULT_DB_PORT": "5432",
-            "VAULT_DB_SSLROOTCERT": "/ca.pem",
-            "VAULT_INBOX_QUEUE": "i",
-            "VAULT_OUTBOX_QUEUE": "o",
-            "VAULT_LOG_BUCKET": "b",
-        }
-    )
-    with pytest.raises(UnavailableProvider):
-        get_provider(deployed)
-    assert issubclass(UnavailableProvider, KeyProviderError)

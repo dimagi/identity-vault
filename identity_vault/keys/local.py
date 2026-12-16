@@ -37,6 +37,7 @@ from identity_vault.keys import (
     KeyProvider,
     UnknownKey,
     check_context,
+    check_entry_context,
     parse_kid,
 )
 
@@ -100,15 +101,16 @@ class LocalKeyProvider(KeyProvider):
             raise DecryptFailed() from None
 
     def generate_data_key(self, kid: str, context: Mapping[str, str]) -> DataKey:
-        aad = canonical_context(context)
+        key = self._at_rest_key(kid)
+        aad = canonical_context(check_entry_context(kid, context))
         plaintext = secrets.token_bytes(DATA_KEY_BYTES)
         nonce = secrets.token_bytes(_NONCE_BYTES)
-        sealed = AESGCM(self._at_rest_key(kid)).encrypt(nonce, plaintext, aad)
+        sealed = AESGCM(key).encrypt(nonce, plaintext, aad)
         return DataKey(plaintext=plaintext, wrapped=_pack(nonce, sealed))
 
     def decrypt_data_key(self, kid: str, wrapped: bytes, context: Mapping[str, str]) -> bytes:
-        aad = canonical_context(context)
         key = self._at_rest_key(kid)
+        aad = canonical_context(check_entry_context(kid, context))
         nonce, sealed = _unpack(wrapped)
         try:
             return AESGCM(key).decrypt(nonce, sealed, aad)
