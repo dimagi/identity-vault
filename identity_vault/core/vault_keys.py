@@ -1,7 +1,9 @@
 """Creating a vault's keys, once per vault (V1b; D47; 07 §6.2's `create_vault`).
 
-`create_vault_keys` is the key work of PersonalID's `create_vault` command (the action worker, V1c,
-reads the command from the inbox and replies), and what `manage.py vault_create_keys` runs by hand.
+`create_vault_keys` is the key work of PersonalID's `create_vault` command, and what
+`manage.py vault_create_keys` runs by hand. `publish_transport_key` is the command's first reply: it
+creates or finds the keys, then publishes the transport key on the outbox. The action worker (V1c)
+reads the command from the inbox, runs that, and replies with `command_result`.
 It creates the vault's row and its first transport and at-rest keys, or, for a vault that has keys,
 returns its current transport key. Repeating it, for whatever reason, creates nothing new and returns
 the same public key (D47).
@@ -21,10 +23,11 @@ use. The checks:
 import hashlib
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from django.db import transaction
 
-from identity_vault import ids, logs
+from identity_vault import ids, logs, outbox
 from identity_vault.core.models import KeyRecord, Vault
 from identity_vault.keys import InvalidKeyInput, KeyProvider, get_provider, parse_kid
 
@@ -81,6 +84,22 @@ def create_vault_keys(vault_id: str, provider: KeyProvider | None = None) -> Tra
         "vault_keys.created" if created else "vault_keys.existing",
         extra={"vault_id": vault_id, "kid": key.kid, "public_key_sha256": key.sha256},
     )
+    return key
+
+
+def publish_transport_key(
+    vault_id: str, command_id: str, provider: KeyProvider | None = None, queue: outbox.Outbox | None = None
+) -> TransportKey:
+    """`create_vault`'s key work and first reply: create or find the vault's keys, then publish the
+    current transport key, naming the command. Repeating it publishes the same key again (D47).
+
+    Sent after `create_vault_keys` has committed. A caller inside a transaction of its own must send
+    only after that commits too (04 V1c)."""
+    if not ids.matches(ids.UUID4, command_id):
+        raise outbox.InvalidMessage()
+    key = create_vault_keys(vault_id, provider)
+    message = outbox.transport_key_published(key.vault_id, key.kid, key.public_key, command_id, datetime.now(UTC))
+    (queue or outbox.Outbox()).send(message)
     return key
 
 
