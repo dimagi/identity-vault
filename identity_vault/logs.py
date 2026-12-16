@@ -61,6 +61,7 @@ FIELDS: dict[str, Callable[[object], bool]] = {
     "event_id": _pattern(ids.UUID),
     "model_sha256": _pattern(ids.SHA256_HEX),
     "envelope_sha256": _pattern(ids.SHA256_HEX),
+    "public_key_sha256": _pattern(ids.SHA256_HEX),
     "meta_sha256": _pattern(ids.SHA256_HEX),
     "type": _one_of("enroll", "verify", "delete", "action", "command", "flag"),
     "command": _pattern(r"[a-z][a-z_]{0,39}"),

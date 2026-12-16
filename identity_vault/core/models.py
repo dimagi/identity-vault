@@ -1,6 +1,5 @@
-"""The vault's data model, as V1a starts it. Later units extend it:
+"""The vault's data model, as V1a started it and V1b extended it. Later units extend it further:
 
-- the transport and at-rest key records (V1b);
 - the action worker's inbox table (V1c);
 - the delete rate limit's hold state (V1d);
 - the registered models (V2).
@@ -8,6 +7,8 @@
 What is fixed here is the shape every later unit relies on:
 
 - a `Vault` is one data container, keyed by `vault_id` (05 §1.1; D19);
+- a `KeyRecord` is one of a vault's keys, by its key ID (05 §1.1, §5): the transport key's public
+  half as published, and when it was retired. The key itself stays with the key provider (V1b);
 - an `Entry` is one enrolment, or a pre-tombstone, keyed by the full vault key (D32). Its template set
   is encrypted under its own data key, and its row carries that key wrapped by the at-rest key (05 §5);
 - a `LogEvent` is the vault log (R8): append-only, holding no biometric data. It is written in the
@@ -23,11 +24,12 @@ constraints keyed on it.
 import uuid
 
 from django.db import models
-from django.db.models import Q
-from django.db.models.functions import Now
+from django.db.models import F, Q, Value
+from django.db.models.functions import Cast, Concat, Now
 from django.utils import timezone
 
 from identity_vault import ids
+from identity_vault.keys import KeyKind
 
 
 def _format(field: str, pattern: str, nullable: bool = True) -> Q:
@@ -76,6 +78,66 @@ class Vault(models.Model):
 
     def __str__(self) -> str:
         return self.vault_id
+
+
+class KeyRecordKind(models.TextChoices):
+    # The database's copy of `keys.KeyKind`, whose values it takes (tests check they agree).
+    TRANSPORT = KeyKind.TRANSPORT.value, "transport"
+    AT_REST = KeyKind.AT_REST.value, "at rest"
+
+
+class KeyRecord(models.Model):
+    """One of a vault's keys, by its key ID: `<vault_id>:t<n>` or `<vault_id>:r<n>` (05 §1.1).
+
+    The key itself is the provider's (a KMS key named by alias, or a local file); this row is the
+    vault's record of it:
+    - a transport key's row holds its public half as published, so "create vault keys" repeated
+      publishes the same bytes (D47);
+    - `key_reference` is the provider's own name for the key (its ARN in KMS, none locally), so the
+      vault notices if its alias later names a different key (08 §5.2).
+
+    Each vault has one current key of each kind, the one with no `retired_at`; retiring a transport
+    key after a compromise (07 §6.2) sets `retired_at`, on PersonalID's clock, and adds `t<n+1>`.
+    """
+
+    Kind = KeyRecordKind
+
+    # Keyed by `vault_id`, so the database can check that a key ID names its own vault.
+    vault = models.ForeignKey(
+        Vault, on_delete=models.PROTECT, to_field="vault_id", db_column="vault_id", related_name="key_records"
+    )
+    kid = models.CharField(max_length=40, unique=True)
+    kind = models.CharField(max_length=1, choices=KeyRecordKind.choices)
+    number = models.PositiveIntegerField()
+    public_key = models.BinaryField(null=True)
+    key_reference = models.CharField(max_length=256, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    retired_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(name="key_record_kid_format", condition=_format("kid", ids.KID, nullable=False)),
+            models.CheckConstraint(name="key_record_kind_known", condition=_one_of("kind", KeyRecordKind)),
+            models.CheckConstraint(
+                name="key_record_kid_parts",
+                condition=Q(
+                    kid=Concat(F("vault_id"), Value(":"), F("kind"), Cast("number", output_field=models.CharField()))
+                ),
+            ),
+            models.CheckConstraint(
+                name="key_record_public_key_iff_transport",
+                condition=(Q(kind=KeyRecordKind.TRANSPORT) & Q(public_key__isnull=False))
+                | (Q(kind=KeyRecordKind.AT_REST) & Q(public_key__isnull=True)),
+            ),
+            models.UniqueConstraint(
+                fields=["vault", "kind"],
+                condition=Q(retired_at__isnull=True),
+                name="key_record_one_current_per_kind",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.kid
 
 
 class EntryStatus(models.TextChoices):
