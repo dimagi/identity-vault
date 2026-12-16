@@ -40,6 +40,23 @@ You need [uv](https://docs.astral.sh/uv/) and Docker with Compose.
 `VAULT_ENVIRONMENT` has no default. Set `VAULT_ENVIRONMENT=local` to run `manage.py` yourself; the
 make targets and compose set it.
 
+Keys:
+- `manage.py vault_create_keys <vault_id>` creates a vault's transport and at-rest keys, or confirms
+  the ones it has. It logs the key ID and the public key's SHA-256. It runs `create_vault_keys`, the
+  key work of PersonalID's `create_vault` command (whose reply, `publish_transport_key`, also
+  publishes the key), and it is idempotent per vault.
+- Locally the key provider is `local`, with keys in `.local-keys/`. In staging and production it is
+  `kms`, which needs the roles its key policies name. The core stack (I1a, not yet written) will
+  provide them:
+  - `VAULT_KMS_WORKER_ROLE_ARN` and `VAULT_KMS_OPERATOR_ROLE_ARN`, exact role ARNs;
+  - `VAULT_KMS_ADMIN_ROLE_ARN`, Identity Center's `VaultAdmin` role, which lives under
+    `aws-reserved/sso.amazonaws.com/`. It must have exactly that shape, with its 16-character
+    suffix given or written as `?`s, for example
+    `arn:aws:iam::<account>:role/aws-reserved/sso.amazonaws.com/eu-west-1/AWSReservedSSO_VaultAdmin_????????????????`.
+    `config.py` refuses anything wider.
+- `manage.py vault_selfcheck --keys` round-trips the self-check vault's keys with the kms provider
+  too. Its first run creates two KMS keys, so it is for vault-staging and new accounts.
+
 Layout:
 - `identity_vault/entrypoint.py` is how every process starts (`manage.py`).
 - `identity_vault/config.py` reads the environment and fails closed. It refuses local-only settings in
@@ -49,9 +66,13 @@ Layout:
 - `identity_vault/logs.py` is the allow-list for every line the process writes, including stdout,
   stderr, warnings and uncaught exceptions.
 - `identity_vault/ids.py` defines every ID format once, for the logs, the keys and the database.
-- `identity_vault/keys/` holds the key providers.
-- `identity_vault/core/` holds the models, migrations and management commands.
-- `infra/` holds the CloudFormation templates.
+- `identity_vault/keys/` holds the key providers (`local.py`, `kms.py`), the key policies the kms
+  provider writes (`policies.py`), and how an entry's templates are sealed (`entries.py`).
+- `identity_vault/core/` holds the models, migrations and management commands, and creating a
+  vault's keys once per vault (`vault_keys.py`).
+- `identity_vault/outbox.py` builds and sends the vault's outbox messages.
+- `infra/` holds the CloudFormation templates, and in `infra/policies/` the documents the core stack
+  will attach.
 
 Rules for vault code:
 - **Log only registered events and allow-listed fields** (`identity_vault/logs.py`). Vault code that
@@ -67,3 +88,11 @@ Rules for vault code:
   parameter group set this, and `vault_selfcheck` checks it.
 - **Local keys are generated** in `.local-keys/` at the repo root, or in a compose volume, and never
   committed.
+- **Key policies are written from reviewed code** (`keys/policies.py`). The worker creates keys with
+  KMS's lockout check bypassed and can never change a policy afterwards, so a policy change is a
+  change to that module and its tests, which compare each policy with 08 §5.2's table and V1b's
+  additions to it. A change reaches only keys created afterwards. VaultAdmin has to update existing
+  keys' policies to match, since the worker refuses a key whose policy differs.
+- **Tests that commit across connections** (races) use the `committing_db` fixture, not
+  `django_db(transaction=True)`: the flush after them has to get past the vault log's TRUNCATE
+  trigger.
