@@ -17,7 +17,7 @@ yet: a vault key with no entry, the count of vaults created today, or a submitte
 Lock order, wherever more than one is taken:
 - processing an inbox row: the row, then the vault key's lock, then the submitter's delete lock (a
   device delete only), then the key's parked rows, each as it is reached;
-- expiry: the vault key's lock, then the row.
+- expiry and the purge: the vault key's lock, then the row.
 Nothing takes a vault key's lock while holding a submitter's delete lock.
 
 Two vault keys can share a lock only by a hash collision, which costs a little waiting, nothing else.

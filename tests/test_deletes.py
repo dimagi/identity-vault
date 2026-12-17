@@ -1,5 +1,6 @@
-"""Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once; the delete rate
-limit, per submitter; and an entry that stays withdrawn while any of its deletes stands."""
+"""Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once and purged 72 hours
+later; the delete rate limit, per submitter; and an entry that stays withdrawn while any of its
+deletes stands."""
 
 import json
 import threading
@@ -10,6 +11,7 @@ import pytest
 from django.db import connection
 from identity_protocols import resources
 from identity_protocols_vectors import matching
+from moto import mock_aws
 
 from identity_vault.config import Limits
 from identity_vault.core.models import (
@@ -22,12 +24,14 @@ from identity_vault.core.models import (
 )
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.matching.stub import StubPalmMatcher
-from identity_vault.worker import actions, deletes, intake
+from identity_vault.vault_log import object_key
+from identity_vault.worker import actions, deletes, intake, shipping
 from identity_vault.worker.context import Context
 from tests.builders import (
     MESSAGE_ID,
     at,
     body,
+    create_log_bucket,
     delivered,
     resealed,
     run_step,
@@ -75,6 +79,10 @@ def send(vector: dict, provider, message: dict | None, when: str, **options) -> 
     """A pass at `when`, delivering `message` if there is one."""
     vector["steps"].append({"at": when, **({"deliver": message} if message else {})})
     return run_step(vector, len(vector["steps"]) - 1, provider, **options)
+
+
+def tick(vector: dict, provider, when: str, **options) -> list[dict]:
+    return send(vector, provider, None, when, **options)
 
 
 def first_key() -> str:
@@ -324,3 +332,66 @@ def test_two_deletes_racing_on_two_workers_cant_both_slip_under_the_limit(commit
             thread.join(timeout=20)
     assert errors == []
     assert sorted(InboxAction.objects.filter(pk__in=pks).values_list("state", flat=True)) == ["final", "held"]
+
+
+# The purge, 72 hours after a delete (D36)
+
+
+@pytest.fixture
+def held(vector, provider):
+    """DELETER's second delete, held over a limit of one per hour; its action ID and vault key."""
+    second = enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    message = delete_of(second)
+    send(vector, provider, message, "2027-01-15T09:20:00.000Z", limits=limits(1))
+    return message["action_id"], second
+
+
+def test_an_entry_keeps_its_key_material_until_its_72_hours_pass(vector, provider):
+    run_step(vector, DELETE, provider)
+    deleted_at = at(vector["steps"][DELETE]["at"])
+    assert deletes.purge_due(deleted_at + timedelta(hours=72) - timedelta(milliseconds=1)) == 0
+    assert Entry.objects.get().ciphertext is not None
+    assert deletes.purge_due(deleted_at + timedelta(hours=72)) == 1
+    entry = Entry.objects.get()
+    assert (entry.at_rest_key_id, entry.wrapped_data_key, entry.nonce, entry.ciphertext) == (None, None, None, None)
+    assert (entry.status, entry.purged_at) == ("withdrawn", deleted_at + timedelta(hours=72))
+    event = LogEvent.objects.get(kind=LogEvent.Kind.PURGE)
+    assert (event.actor_kind, event.vault_key) == ("system", entry.vault_key)
+
+
+def test_a_purged_entry_is_purged_once(vector, provider):
+    run_step(vector, DELETE, provider)
+    later = at(vector["steps"][DELETE]["at"]) + timedelta(hours=80)
+    deletes.purge_due(later)
+    assert deletes.purge_due(later) == 0
+    assert LogEvent.objects.filter(kind=LogEvent.Kind.PURGE).count() == 1
+
+
+def test_72_hours_on_no_key_material_is_left_and_the_log_holds_the_delete(vector, provider, settings):
+    """04 V1d's done-check, with the log copied to moto's bucket."""
+    run_step(vector, DELETE, provider)
+    deletes.purge_due(at(vector["steps"][DELETE]["at"]) + timedelta(hours=72))
+    with mock_aws():
+        s3 = create_log_bucket(settings)
+        shipping.ship()
+        for kind in (LogEvent.Kind.WITHDRAW, LogEvent.Kind.PURGE):
+            event = LogEvent.objects.get(kind=kind)
+            s3.head_object(Bucket=settings.VAULT.log_bucket, Key=object_key(event))
+    assert not Entry.objects.filter(ciphertext__isnull=False).exists()
+
+
+def test_a_held_delete_is_never_purged(vector, provider, held):
+    _, second = held
+    deletes.purge_due(at("2027-02-15T09:00:00.000Z"))
+    assert Entry.objects.get(vault_key=second).ciphertext is not None
+    assert Entry.objects.get(vault_key=first_key()).ciphertext is None
+
+
+def test_another_delete_of_a_held_entry_starts_its_purge(vector, provider, held):
+    """An admin's delete (D47) or another member's isn't held by someone else's hold."""
+    _, second = held
+    send(vector, provider, delete_of(second, OTHER), "2027-01-15T10:00:00.000Z", limits=limits(1))
+    assert Entry.objects.get(vault_key=second).purge_after == at("2027-01-18T10:00:00.000Z")
+    tick(vector, provider, "2027-01-18T10:00:00.000Z")
+    assert Entry.objects.get(vault_key=second).ciphertext is None

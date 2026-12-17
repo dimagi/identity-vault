@@ -7,7 +7,8 @@ Each pass, in order:
    those messages in the same way;
 3. does the pass's work on the database (`process`, the one list of steps the tests run too):
    - every due command, then every due action (D51: commands first);
-   - answers the verifies parked too long;
+   - answers the verifies parked too long, and purges the withdrawn entries whose purge time has
+     passed (`worker.deletes`);
 4. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`);
 5. copies the vault log's new events to its bucket (`worker.shipping`). Results don't wait for it
    (D53), so a bucket outage never delays them.
@@ -28,7 +29,7 @@ import threading
 from django.db import close_old_connections
 
 from identity_vault import logs
-from identity_vault.worker import actions, commands, drain, sending, shipping
+from identity_vault.worker import actions, commands, deletes, drain, sending, shipping
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import LONG_POLL_SECONDS, InboxQueue, receive
 
@@ -88,3 +89,4 @@ def process(ctx: Context, stopping: threading.Event | None = None) -> None:
             pass
     if not stopped():
         actions.expire_parked(ctx)
+        deletes.purge_due(ctx.now(), stopping=stopping)

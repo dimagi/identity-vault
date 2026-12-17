@@ -1,6 +1,6 @@
-"""Deletes: taking effect and holding (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change to a
-delete's state is made here, under the vault key's lock (`locks.lock_vault_key`), which the caller
-holds.
+"""Deletes: taking effect, holding and purging (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change
+to a delete's state is made here, under the vault key's lock (`locks.lock_vault_key`), which the
+caller holds.
 
 **A delete takes effect** when the worker processes it, whoever sent it, and is recorded as a
 `Deletion` and in the vault log, naming who sent it: a device delete its submitter's `uaid`, an
@@ -24,14 +24,21 @@ enroller's. The count and the delete are made under the submitter's lock
 **A held delete** has taken effect, its entry out of matching, but waits for an operator: its action
 has no answer yet (`InboxState.HELD`), and it gives its entry no purge time.
 
-**A withdrawn entry's purge time** is 72 hours (`UNDO_WINDOW`) after the earliest of its standing
-deletes that isn't held: `purge_time`. An entry whose only standing deletes are held has none.
+**The purge** (`purge_due`), a step in each pass, removes a withdrawn entry's wrapped data key,
+nonce and ciphertext together, so its templates can't be recovered (05 §5). An entry's purge time is
+72 hours (`UNDO_WINDOW`) after the earliest of its standing deletes that isn't held: `purge_time`.
+An entry whose only standing deletes are held has none.
 """
 
+import logging
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from django.db import transaction
+
+from identity_vault import logs
 from identity_vault.config import Limits
 from identity_vault.core.models import (
     ActionType,
@@ -46,6 +53,10 @@ from identity_vault.core.models import (
 from identity_vault.worker import answers, locks, results
 
 UNDO_WINDOW = timedelta(hours=72)
+PURGE_BATCH = 100  # entries per pass
+
+log = logging.getLogger("identity_vault.deletes")
+logs.register_events("purge.done")
 
 
 @dataclass(frozen=True)
@@ -206,4 +217,44 @@ def _log_delete(delete: Delete, kind: str) -> None:
         case_id=delete.case_id,
         reason=delete.reason,
         **actor,
+    )
+
+
+def purge_due(now: datetime, *, batch: int = PURGE_BATCH, stopping: threading.Event | None = None) -> int:
+    """Purge the withdrawn entries whose purge time has passed, oldest first. Returns how many."""
+    due = Entry.objects.filter(status=Entry.Status.WITHDRAWN, purged_at__isnull=True, purge_after__lte=now)
+    purged = 0
+    for pk, vault_id, vault_key in list(
+        due.order_by("purge_after", "pk").values_list("pk", "vault__vault_id", "vault_key")[:batch]
+    ):
+        if stopping is not None and stopping.is_set():
+            break
+        with transaction.atomic():
+            # The vault key's lock first, then the row, as a delete and an undo take them.
+            locks.lock_vault_key(vault_id, vault_key)
+            entry = due.select_for_update().filter(pk=pk).first()
+            if entry is None:
+                continue  # undone meanwhile
+            purge(entry, now)
+            purged += 1
+    if purged:
+        log.info("purge.done", extra={"count": purged})
+    return purged
+
+
+_KEY_MATERIAL = ("at_rest_key", "wrapped_data_key", "nonce", "ciphertext")
+
+
+def purge(entry: Entry, now: datetime) -> None:
+    """Remove the entry's key material for good, and log it. The caller holds the vault key's lock."""
+    for name in _KEY_MATERIAL:
+        setattr(entry, name, None)
+    entry.purged_at = now
+    entry.save(update_fields=[*_KEY_MATERIAL, "purged_at"])
+    LogEvent.objects.create(
+        vault=entry.vault,
+        kind=LogEvent.Kind.PURGE,
+        actor_kind=ActorKind.SYSTEM,
+        actor_ref="system",
+        vault_key=entry.vault_key,
     )
