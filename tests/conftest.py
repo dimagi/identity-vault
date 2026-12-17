@@ -11,8 +11,8 @@ from identity_vault import logs
 
 OUTPUT_KEYS = {"ts", "level", "logger", "event", "dropped", "exc_class", "exc_frames", "exc_chain"} | set(logs.FIELDS)
 
-# Event names the log tests use, as the action worker (V1c) will register them.
-logs.register_events("action.processed", "action.failed", "action.rejected")
+# The log tests use the action worker's event names, which importing it registers.
+import identity_vault.worker.actions  # noqa: E402, F401
 
 
 def _is_vault_logger(name: str) -> bool:
