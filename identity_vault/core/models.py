@@ -318,6 +318,7 @@ class LogKind(models.TextChoices):
     PURGE = "purge"
     VAULT_REMOVED = "vault_removed"
     DRAIN = "drain"
+    DECISION = "decision"  # an operator asking for a release or an undo
 
 
 class ActorKind(models.TextChoices):
@@ -343,7 +344,8 @@ class LogEvent(models.Model):
     - `kind` says what happened. An `action` names its envelope's digest, `envelope_sha256`, and also
       its `action_type`, `action_id` and `vault_key` once the vault has checked them: an ID that hasn't
       passed the ID loop could be any text, and this log can't be deleted. A `command` names its
-      `command_id`, and a `flag` its `flag_id`.
+      `command_id`, and a `flag` its `flag_id`. An operator's `decision`, and the `release` or `undo`
+      the worker carries out for it, name the decision's `decision_id`.
 
     Append-only. Django refuses updates and deletes here (`AppendOnlyViolation`). Triggers
     (migration 0002) refuse them in the database for every login but the table's owner. They also
@@ -371,6 +373,7 @@ class LogEvent(models.Model):
     case_id = models.CharField(max_length=64, null=True, blank=True)
     code = models.CharField(max_length=40, null=True, blank=True)
     reason = models.CharField(max_length=32, null=True, blank=True)
+    decision_id = models.UUIDField(null=True, blank=True)
     shipped_at = models.DateTimeField(null=True, blank=True)
 
     objects = LogEventQuerySet.as_manager()
@@ -395,7 +398,8 @@ class LogEvent(models.Model):
                 name="log_event_kind_shape",
                 condition=(~Q(kind=LogKind.ACTION) | _none_null("envelope_sha256"))
                 & (~Q(kind=LogKind.COMMAND) | _none_null("command_id"))
-                & (~Q(kind=LogKind.FLAG) | _none_null("flag_id")),
+                & (~Q(kind=LogKind.FLAG) | _none_null("flag_id"))
+                & (~Q(kind__in=[LogKind.DECISION, LogKind.RELEASE, LogKind.UNDO]) | _none_null("decision_id")),
             ),
         ]
         indexes = [models.Index(fields=["shipped_at", "occurred_at"], name="log_event_unshipped")]
@@ -873,12 +877,26 @@ class OutgoingMessage(models.Model):
 
 class DecisionKind(models.TextChoices):
     DRAIN_INBOX_DLQ = "drain_inbox_dlq"
+    RELEASE_HELD_DELETE = "release_held_delete"
+    UNDO_DELETE = "undo_delete"
+
+
+class DecisionReason(models.TextChoices):
+    """Why an operator released or undid a delete: a closed list, since the vault log can't be
+    deleted and must never hold free text (D53)."""
+
+    REVIEWED = "reviewed"  # a release, after reviewing the hold
+    MISTAKEN_DELETE = "mistaken_delete"
+    MALICIOUS_DELETE = "malicious_delete"
+    OTHER = "other"
 
 
 class OperatorDecision(models.Model):
     """An operator's request to the worker (08 §5.1), written by the operator's database login and
-    only read by the worker's. Draining the inbox's dead-letter queue is the first (08 §5.3); V1d adds
-    releasing held deletes and undoing them."""
+    only read by the worker's. Draining the inbox's dead-letter queue is the first (08 §5.3). V1d adds
+    releasing a held delete and undoing a delete. Each names the delete by its own ID, a device's
+    `action_id` or a `delete_entry` command's ID, never just its vault key, so it acts on the delete
+    the operator reviewed (D53); and each says why."""
 
     Kind = DecisionKind
 
@@ -887,18 +905,63 @@ class OperatorDecision(models.Model):
     # The operator's IAM role session name, as the vault log records an operator (R8).
     requested_by = models.CharField(max_length=128)
     requested_at = models.DateTimeField(db_default=Now(), editable=False)
+    delete_action_id = models.CharField(max_length=64, null=True, blank=True)
+    delete_command_id = models.UUIDField(null=True, blank=True)
+    reason = models.CharField(max_length=32, choices=DecisionReason.choices, null=True, blank=True)
 
     class Meta:
         constraints = [
-            models.CheckConstraint(name="operator_decision_kind_known", condition=_one_of("kind", DecisionKind)),
+            models.CheckConstraint(
+                name="operator_decision_choices_known",
+                condition=_one_of("kind", DecisionKind) & _one_of("reason", DecisionReason, nullable=True),
+            ),
+            models.CheckConstraint(
+                name="operator_decision_formats", condition=_format("delete_action_id", ids.COMPOSITE_ID)
+            ),
+            # A drain names nothing. A release names a device delete, the only kind ever held; an undo
+            # names one delete, a device's or an admin's. Both say why.
+            models.CheckConstraint(
+                name="operator_decision_kind_shape",
+                condition=(
+                    Q(kind=DecisionKind.DRAIN_INBOX_DLQ) & _all_null("delete_action_id", "delete_command_id", "reason")
+                )
+                | (
+                    Q(kind=DecisionKind.RELEASE_HELD_DELETE)
+                    & _none_null("delete_action_id", "reason")
+                    & Q(delete_command_id__isnull=True)
+                )
+                | (
+                    Q(kind=DecisionKind.UNDO_DELETE)
+                    & Q(reason__isnull=False)
+                    & (
+                        (Q(delete_action_id__isnull=False) & Q(delete_command_id__isnull=True))
+                        | (Q(delete_action_id__isnull=True) & Q(delete_command_id__isnull=False))
+                    )
+                ),
+            ),
         ]
 
     def __str__(self) -> str:
         return str(self.decision_id)
 
 
+class DecisionOutcome(models.TextChoices):
+    """What carrying out a release or an undo did."""
+
+    RELEASED = "released"
+    UNDONE = "undone"  # and the entry matches again
+    STILL_DELETED = "still_deleted"  # undone, but another of the entry's deletes still stands
+    NOT_HELD = "not_held"  # a release of a delete that isn't held
+    NOT_DELETED = "not_deleted"  # an undo of a delete the vault doesn't have, or already undid
+    PURGED = "purged"  # an undo after the key material was purged
+    WINDOW_CLOSED = "window_closed"  # an undo past the delete's 72 hours
+    ENROLMENT_DISCARDED = "enrolment_discarded"  # an undo of a pre-tombstone that discarded an enrolment
+
+
 class DecisionRun(models.Model):
     """The worker carrying out one operator decision, once: claimed by creating this row."""
+
+    Outcome = DecisionOutcome
 
     decision = models.OneToOneField(OperatorDecision, on_delete=models.PROTECT, related_name="run")
     claimed_at = models.DateTimeField()
@@ -906,3 +969,12 @@ class DecisionRun(models.Model):
     # For a drain: the messages taken into the inbox, and those left on the dead-letter queue.
     taken = models.PositiveIntegerField(default=0)
     left = models.PositiveIntegerField(default=0)
+    # For a release or an undo.
+    outcome = models.CharField(max_length=24, choices=DecisionOutcome.choices, null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="decision_run_outcome_known", condition=_one_of("outcome", DecisionOutcome, nullable=True)
+            ),
+        ]

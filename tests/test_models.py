@@ -11,6 +11,7 @@ from django.utils import timezone
 from identity_vault.core.models import (
     AppendOnlyViolation,
     Application,
+    DecisionRun,
     Deletion,
     Entry,
     FlagNotice,
@@ -18,6 +19,7 @@ from identity_vault.core.models import (
     InboxCommand,
     KeyRecord,
     LogEvent,
+    OperatorDecision,
     RegisteredModel,
     Vault,
 )
@@ -601,3 +603,57 @@ def test_only_a_pre_tombstone_records_a_discarded_enrolment(vault):
     other = f"uk-1-{UAID}-1b4e28ba-2fa1-41d2-883f-0016d3cca427"
     assert_refused(active_entry(vault, vault_key=other, discarded_enrolment_at=timezone.now()), "entry_active_shape")
     assert_refused(withdrawn(vault, vault_key=other, discarded_enrolment_at=timezone.now()), "entry_withdrawn_shape")
+
+
+def decision(**overrides) -> OperatorDecision:
+    fields = {
+        "kind": "undo_delete",
+        "requested_by": "ops-person",
+        "delete_action_id": ENROL_ID,
+        "reason": "mistaken_delete",
+    }
+    return OperatorDecision(**{**fields, **overrides})
+
+
+def test_each_decision_shape_saves(vault):
+    OperatorDecision(kind="drain_inbox_dlq", requested_by="ops-person").save()
+    decision().save()
+    decision(delete_action_id=None, delete_command_id=COMMAND_ID).save()
+    decision(kind="release_held_delete", reason="reviewed").save()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"delete_action_id": None}, "operator_decision_kind_shape"),
+        ({"delete_command_id": COMMAND_ID}, "operator_decision_kind_shape"),
+        ({"reason": None}, "operator_decision_kind_shape"),
+        ({"kind": "drain_inbox_dlq"}, "operator_decision_kind_shape"),
+        (
+            {"kind": "release_held_delete", "delete_action_id": None, "delete_command_id": COMMAND_ID},
+            "operator_decision_kind_shape",
+        ),
+        ({"reason": "because"}, "operator_decision_choices_known"),
+        ({"kind": "purge_now"}, "operator_decision_choices_known"),
+        ({"delete_action_id": "uk-1-x"}, "operator_decision_formats"),
+    ],
+)
+def test_a_decision_is_refused_out_of_shape(vault, overrides, constraint):
+    assert_refused(decision(**overrides), constraint)
+
+
+def test_a_decision_runs_outcome_is_known(vault):
+    made = decision()
+    made.save()
+    assert_refused(
+        DecisionRun(decision=made, claimed_at=timezone.now(), outcome="maybe"), "decision_run_outcome_known"
+    )
+    DecisionRun(decision=made, claimed_at=timezone.now(), outcome=DecisionRun.Outcome.UNDONE).save()
+
+
+@pytest.mark.parametrize("kind", [LogEvent.Kind.DECISION, LogEvent.Kind.RELEASE, LogEvent.Kind.UNDO])
+def test_a_release_or_undo_names_its_decision(vault, kind):
+    event = LogEvent(vault=vault, kind=kind, actor_kind="operator", actor_ref="ops-person", vault_key=VAULT_KEY)
+    assert_refused(event, "log_event_kind_shape")
+    event.decision_id = uuid.uuid4()
+    event.save()
