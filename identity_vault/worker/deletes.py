@@ -28,6 +28,10 @@ has no answer yet (`InboxState.HELD`), and it gives its entry no purge time.
 nonce and ciphertext together, so its templates can't be recovered (05 §5). An entry's purge time is
 72 hours (`UNDO_WINDOW`) after the earliest of its standing deletes that isn't held: `purge_time`.
 An entry whose only standing deletes are held has none.
+
+**Alarms** (`report_overdue`), each pass: `purge.overdue`, entries still holding key material an
+hour past their purge time, and `delete.held_overdue`, deletes held over 7 days. Neither acts by
+itself; each is for an alarm (I1a) and V3's report.
 """
 
 import logging
@@ -54,9 +58,11 @@ from identity_vault.worker import answers, locks, results
 
 UNDO_WINDOW = timedelta(hours=72)
 PURGE_BATCH = 100  # entries per pass
+PURGE_OVERDUE = timedelta(hours=1)
+HELD_TOO_LONG = timedelta(days=7)
 
 log = logging.getLogger("identity_vault.deletes")
-logs.register_events("purge.done")
+logs.register_events("purge.done", "purge.overdue", "delete.held_overdue")
 
 
 @dataclass(frozen=True)
@@ -258,3 +264,22 @@ def purge(entry: Entry, now: datetime) -> None:
         actor_ref="system",
         vault_key=entry.vault_key,
     )
+
+
+def overdue_purges(now: datetime) -> int:
+    """Withdrawn entries still holding key material an hour past their purge time."""
+    return Entry.objects.filter(
+        status=Entry.Status.WITHDRAWN, purged_at__isnull=True, purge_after__lte=now - PURGE_OVERDUE
+    ).count()
+
+
+def held_too_long(now: datetime) -> int:
+    """Deletes held for an operator for more than `HELD_TOO_LONG`."""
+    return Deletion.objects.held().filter(held_at__lte=now - HELD_TOO_LONG).count()
+
+
+def report_overdue(now: datetime) -> None:
+    if overdue := overdue_purges(now):
+        log.warning("purge.overdue", extra={"count": overdue})
+    if held := held_too_long(now):
+        log.warning("delete.held_overdue", extra={"count": held})

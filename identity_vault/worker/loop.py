@@ -7,8 +7,8 @@ Each pass, in order:
    those messages in the same way;
 3. does the pass's work on the database (`process`, the one list of steps the tests run too):
    - every due command, then every due action (D51: commands first);
-   - answers the verifies parked too long, and purges the withdrawn entries whose purge time has
-     passed (`worker.deletes`);
+   - answers the verifies parked too long, purges the withdrawn entries whose purge time has passed,
+     and logs what has waited too long (`worker.deletes`);
 4. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`);
 5. copies the vault log's new events to its bucket (`worker.shipping`). Results don't wait for it
    (D53), so a bucket outage never delays them.
@@ -90,3 +90,4 @@ def process(ctx: Context, stopping: threading.Event | None = None) -> None:
     if not stopped():
         actions.expire_parked(ctx)
         deletes.purge_due(ctx.now(), stopping=stopping)
+        deletes.report_overdue(ctx.now())

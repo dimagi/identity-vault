@@ -395,3 +395,21 @@ def test_another_delete_of_a_held_entry_starts_its_purge(vector, provider, held)
     assert Entry.objects.get(vault_key=second).purge_after == at("2027-01-18T10:00:00.000Z")
     tick(vector, provider, "2027-01-18T10:00:00.000Z")
     assert Entry.objects.get(vault_key=second).ciphertext is None
+
+
+def test_a_purge_an_hour_late_is_reported(vector, provider, captured_logs):
+    run_step(vector, DELETE, provider)
+    deadline = at(vector["steps"][DELETE]["at"]) + timedelta(hours=72)
+    deletes.report_overdue(deadline + timedelta(minutes=59))
+    assert not [r for r in captured_logs.records if r["event"] == "purge.overdue"]
+    deletes.report_overdue(deadline + timedelta(hours=1))
+    assert [r["count"] for r in captured_logs.records if r["event"] == "purge.overdue"] == [1]
+    deletes.purge_due(deadline)
+    assert deletes.overdue_purges(deadline + timedelta(days=30)) == 0  # a purged entry is never overdue
+
+
+def test_a_delete_held_over_7_days_is_reported(vector, provider, held, captured_logs):
+    deletes.report_overdue(at("2027-01-22T09:19:00.000Z"))
+    assert not [r for r in captured_logs.records if r["event"] == "delete.held_overdue"]
+    deletes.report_overdue(at("2027-01-22T09:21:00.000Z"))
+    assert [r["count"] for r in captured_logs.records if r["event"] == "delete.held_overdue"] == [1]
