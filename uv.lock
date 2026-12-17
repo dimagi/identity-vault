@@ -191,6 +191,21 @@ wheels = [
 ]
 
 [[package]]
+name = "identity-protocols"
+version = "0.2.0"
+source = { git = "https://github.com/dimagi/identity-protocols?rev=4e7ec7f11e852d1804030e006f2d334fc30a0e83#4e7ec7f11e852d1804030e006f2d334fc30a0e83" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "jsonschema" },
+    { name = "referencing" },
+]
+
+[[package]]
+name = "identity-protocols-vectors"
+version = "0.2.0"
+source = { git = "https://github.com/dimagi/identity-protocols?subdirectory=vectors&rev=4e7ec7f11e852d1804030e006f2d334fc30a0e83#4e7ec7f11e852d1804030e006f2d334fc30a0e83" }
+
+[[package]]
 name = "identity-vault"
 version = "0.1.0"
 source = { virtual = "." }
@@ -198,12 +213,14 @@ dependencies = [
     { name = "boto3" },
     { name = "cryptography" },
     { name = "django" },
+    { name = "identity-protocols" },
     { name = "jsonschema" },
     { name = "psycopg", extra = ["binary"] },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "identity-protocols-vectors" },
     { name = "moto", extra = ["s3"] },
     { name = "pytest" },
     { name = "pytest-django" },
@@ -215,12 +232,14 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.40,<2" },
     { name = "cryptography", specifier = ">=45,<47" },
     { name = "django", specifier = ">=5.2.9,<5.3" },
+    { name = "identity-protocols", git = "https://github.com/dimagi/identity-protocols?rev=4e7ec7f11e852d1804030e006f2d334fc30a0e83" },
     { name = "jsonschema", specifier = ">=4.25,<5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "identity-protocols-vectors", git = "https://github.com/dimagi/identity-protocols?subdirectory=vectors&rev=4e7ec7f11e852d1804030e006f2d334fc30a0e83" },
     { name = "moto", extras = ["s3", "sqs"], specifier = ">=5.1,<6" },
     { name = "pytest", specifier = ">=8.4,<9" },
     { name = "pytest-django", specifier = ">=4.11,<5" },

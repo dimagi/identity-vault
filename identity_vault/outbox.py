@@ -60,7 +60,7 @@ def transport_key_published(
     vault_id: str, kid: str, public_key: bytes, command_id: str, published_at: datetime
 ) -> dict:
     """07 §6.3's `transport_key_published` for the key `kid` (its public half as SPKI DER), caused by
-    the `create_vault` or `retire_transport_key` command named by `command_id`. `signature` is
+    the `create_vault` or `rotate_transport_key` command named by `command_id`. `signature` is
     reserved, and null until keys are signed (D46)."""
     if not ids.matches(ids.UUID4, command_id) or not isinstance(public_key, bytes) or not public_key:
         raise InvalidMessage()

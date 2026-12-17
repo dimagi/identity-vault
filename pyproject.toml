@@ -4,18 +4,23 @@ version = "0.1.0"
 description = "The isolated vault behind PersonalID Identity Services: a worker with no inbound endpoint."
 readme = "README.md"
 requires-python = "==3.13.*"
-# identity-protocols joins these when the action worker (V1c) first imports it, as a git
-# dependency pinned to a tag or commit, never a branch (D50).
+# identity-protocols is pinned to a commit, never a branch (D50): a tag can move and a commit can't.
+# The tag it carries is in the comment. Its test vectors, with their TEST-ONLY transport key, are a
+# dev dependency from the same commit, so they never reach the image.
 dependencies = [
     "boto3>=1.40,<2",
     "cryptography>=45,<47",
     "django>=5.2.9,<5.3",
+    # v0.2.0
+    "identity-protocols @ git+https://github.com/dimagi/identity-protocols@4e7ec7f11e852d1804030e006f2d334fc30a0e83",
     "jsonschema>=4.25,<5",
     "psycopg[binary]>=3.2,<4",
 ]
 
 [dependency-groups]
 dev = [
+    # v0.2.0, the same commit as identity-protocols above
+    "identity-protocols-vectors @ git+https://github.com/dimagi/identity-protocols@4e7ec7f11e852d1804030e006f2d334fc30a0e83#subdirectory=vectors",
     "moto[s3,sqs]>=5.1,<6",
     "pytest>=8.4,<9",
     "pytest-django>=4.11,<5",
