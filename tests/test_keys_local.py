@@ -181,3 +181,30 @@ def test_an_empty_or_malformed_context_is_refused(context):
 
 def test_the_canonical_context_is_order_free():
     assert canonical_context({"b": "2", "a": "1"}) == canonical_context({"a": "1", "b": "2"}) == b'{"a":"1","b":"2"}'
+
+
+def test_an_imported_transport_key_must_be_rsa_3072(tmp_path):
+    """Only for the scenario vectors' TEST-ONLY key; anything else is refused."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from identity_vault.keys import InvalidKeyInput
+
+    provider = LocalKeyProvider(tmp_path / "keys")
+    vault_id = "vlt_" + "f" * 26
+    small = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    with pytest.raises(InvalidKeyInput):
+        provider.import_transport_key(f"{vault_id}:t1", small)
+    good = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    der = good.private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    with pytest.raises(InvalidKeyInput):
+        provider.import_transport_key(f"{vault_id}:r1", der)
+    provider.import_transport_key(f"{vault_id}:t1", der)
+    public = good.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    assert provider.transport_public_key(f"{vault_id}:t1") == public
