@@ -31,6 +31,14 @@ SHA256_HEX = r"[0-9a-f]{64}"
 # An AWS service's error code (`ThrottlingException`), or `connection` for an unreachable service.
 SERVICE_ERROR_CODE = r"[A-Za-z][A-Za-z0-9.]{0,63}"
 MODALITY = r"palm"
+# What arrives before the vault has run the ID loop on it (05 §1.2-§1.3; identity-protocols' common
+# schema): a scheme token, then printable ASCII without spaces, at most 64 characters in all (the
+# column's length). Only `COMPOSITE_ID`, which has passed the loop, goes into the vault log.
+SCHEME = r"[a-z]{1,8}-[0-9]{1,3}"
+COMPOSITE_ID_SYNTAX = rf"{SCHEME}-[!-~]+"
+CASE_ID = r"[A-Za-z0-9._-]{1,64}"
+# A result or rejection code (05 §6), checked against a pattern, not a closed list.
+CODE = r"[A-Z][A-Z0-9_]{0,39}"
 
 
 def matches(pattern: str, value: object) -> bool:
