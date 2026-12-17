@@ -13,7 +13,8 @@ every login but the owner, which could disable them (04 I1a). The two others:
   PostgreSQL refuses `RETURNING` without `SELECT` on them. It reads nothing else.
 
 `statements` gives the GRANTs that I1a's setup task runs. The tests run the worker and the operator's
-commands under them (`tests/test_grants.py`).
+commands under them (`tests/test_grants.py`). `WORKER_REFUSED` is what the worker's login must never
+hold, which `vault_selfcheck --worker` checks a deployed worker's login against.
 """
 
 import re
@@ -36,6 +37,13 @@ WORKER = {
     "core_operatordecision": ("SELECT",),
     "core_decisionrun": ("SELECT", "INSERT", "UPDATE"),
 }
+
+# What the worker's login must never hold, on any column: writing a decision would let it forge one,
+# and deleting from or truncating the vault log, or adding a trigger to it, would let it lose one.
+WORKER_REFUSED = (
+    ("core_operatordecision", ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER")),
+    ("core_logevent", ("DELETE", "TRUNCATE", "TRIGGER")),
+)
 
 OPERATOR = {
     "core_operatordecision": ("INSERT", "SELECT (id, requested_at)"),

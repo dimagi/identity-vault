@@ -12,6 +12,7 @@ from moto import mock_aws
 
 from identity_vault import aws
 from identity_vault.core import grants
+from identity_vault.core.management.commands import vault_selfcheck
 from identity_vault.core.models import DecisionRun, Entry, LogEvent, OperatorDecision
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.outbox import Outbox
@@ -28,10 +29,11 @@ OPERATOR_ROLE = "vault_test_operator"
 
 
 @contextmanager
-def as_login(table_grants: dict, role: str):
+def as_login(table_grants: dict, role: str, *, extra: tuple[str, ...] = ()):
+    """Run as a new `role` with `table_grants`, and `extra` statements (each naming the role as `{role}`)."""
     with connection.cursor() as cursor:
         cursor.execute(f"CREATE ROLE {role}")
-        for statement in grants.statements(table_grants, role):
+        for statement in [*grants.statements(table_grants, role), *(e.format(role=role) for e in extra)]:
             cursor.execute(statement)
         cursor.execute(f"SET ROLE {role}")
     try:
@@ -100,6 +102,41 @@ def test_the_worker_cant_write_decisions_or_change_the_log(vault_with_a_log_even
         refused("DELETE FROM core_operatordecision WHERE id = %s", [decision.pk])
         refused("UPDATE core_logevent SET reason = %s", ["forged"])
         refused("DELETE FROM core_logevent")
+
+
+def test_the_selfcheck_passes_the_workers_login_and_fails_the_owner():
+    with as_login(grants.WORKER, WORKER_ROLE):
+        vault_selfcheck._check_worker_grants()
+    with pytest.raises(vault_selfcheck.SelfCheckFailed):
+        vault_selfcheck._check_worker_grants()
+
+
+def owner() -> str:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT tableowner FROM pg_tables WHERE tablename = 'core_entry'")
+        return cursor.fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("GRANT INSERT ON core_operatordecision TO {role}",),
+        ("GRANT UPDATE (reason) ON core_operatordecision TO {role}",),  # a column grant
+        ("GRANT TRIGGER ON core_logevent TO {role}",),
+        ("GRANT UPDATE (reason) ON core_logevent TO {role}",),  # a log column but shipped_at
+        ("GRANT {owner} TO {role}",),  # could act as the tables' owner
+    ],
+)
+def test_the_selfcheck_fails_a_worker_that_can_forge_a_decision_or_change_the_log(extra):
+    statements = tuple(e.replace("{owner}", owner()) for e in extra)
+    with as_login(grants.WORKER, WORKER_ROLE, extra=statements), pytest.raises(vault_selfcheck.SelfCheckFailed):
+        vault_selfcheck._check_worker_grants()
+
+
+def test_the_worker_holds_nothing_its_selfcheck_refuses():
+    for table, refused_privileges in grants.WORKER_REFUSED:
+        granted = {p.split(" ")[0] for p in grants.WORKER.get(table, ())}
+        assert not granted & set(refused_privileges), table
 
 
 def test_the_operators_drain_request_runs_under_its_grants(aws_world):
