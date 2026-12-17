@@ -12,7 +12,12 @@ so an Application's `register_application` is usually in before its first action
 - **`rotate_transport_key`** retires the key as of PersonalID's `retired_at` and publishes `t<n+1>`,
   at most once per vault per 24 hours, since each creates a KMS key; another is `RATE_LIMITED`,
   flagged for V3 (D51).
-- **`delete_entry`** and **`register_model`** belong to V1d and V2; until then they are `error` (D51).
+- **`delete_entry`** is an admin delete (V1d; D47): as a device delete, with no case check, never
+  held by the delete rate limit and not counted by it. With no entry it pre-tombstones the key. It
+  answers `{"tombstoned": true, "pre_tombstoned": …}`, the latter true when the key is pre-tombstoned
+  afterwards. An Application the vault doesn't have is `APPLICATION_UNKNOWN`, and a vault key whose
+  scheme that Application doesn't allow is `ARGS_INVALID`.
+- **`register_model`** belongs to V2; until then it is `error` (D51).
 - A command whose arguments or issuer the vault refuses was marked at intake: `ARGS_INVALID`.
 
 Every command gets a vault-log entry naming who issued it (R8): a PersonalID admin or an identity
@@ -27,9 +32,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from django.db import transaction
+from identity_protocols import ids as protocol_ids
 
 from identity_vault import logs, outbox
-from identity_vault.core.models import Application, InboxCommand, InboxState, LogEvent, Vault
+from identity_vault.core.models import Application, Entry, InboxCommand, InboxState, LogEvent, Vault
 from identity_vault.core.vault_keys import (
     RotationLimited,
     TransportKeyUnknown,
@@ -37,13 +43,13 @@ from identity_vault.core.vault_keys import (
     rotate_transport_key,
     transport_key_message,
 )
-from identity_vault.worker import attempts, codes, locks, sending
+from identity_vault.worker import attempts, codes, deletes, locks, sending
 from identity_vault.worker.context import Context
 
 log = logging.getLogger("identity_vault.commands")
 logs.register_events("command.processed", "command.retry", "command.failed", "vault.cap_reached")
 
-LATER_UNITS = frozenset({"delete_entry", "register_model"})  # V1d's and V2's (D51)
+LATER_UNITS = frozenset({"register_model"})  # V2's (D51)
 NEW_VAULT_WINDOW = timedelta(hours=24)
 
 
@@ -93,11 +99,12 @@ def _run(row: InboxCommand, ctx: Context, now: datetime) -> Answer:
     if row.intake_code:
         return rejected(row.intake_code)
     if row.command in LATER_UNITS:
-        return Answer(status="error")  # until V1d and V2 (D51)
+        return Answer(status="error")  # until V2 (D51)
     handler = {
         "create_vault": _create_vault,
         "register_application": _register_application,
         "rotate_transport_key": _rotate_transport_key,
+        "delete_entry": _delete_entry,
     }.get(row.command)
     if handler is None:
         return rejected(codes.ARGS_INVALID)
@@ -146,6 +153,24 @@ def _rotate_transport_key(row: InboxCommand, args: dict, ctx: Context, now: date
         return rejected(codes.RATE_LIMITED)
     sending.queue(transport_key_message(key, str(row.command_id), now))
     return Answer(status="ok", result={"retired_kid": retired.kid, "new_kid": key.kid})
+
+
+def _delete_entry(row: InboxCommand, args: dict, ctx: Context, now: datetime) -> Answer:
+    vault = Vault.objects.filter(vault_id=args["vault_id"]).first()
+    if vault is None:
+        return rejected(codes.VAULT_UNKNOWN)
+    application = Application.objects.filter(vault=vault, application_id=args["application_id"]).first()
+    if application is None:
+        return rejected(codes.APPLICATION_UNKNOWN)
+    vault_key = args["vault_key"]
+    try:
+        protocol_ids.parse_id(vault_key, application.id_schemes)
+    except protocol_ids.IdError:
+        return rejected(codes.ARGS_INVALID)
+    locks.lock_vault_key(vault.vault_id, vault_key)
+    entry = Entry.objects.filter(vault=vault, vault_key=vault_key).first()
+    deletion = deletes.take_effect(deletes.Delete.admin(vault, vault_key, args["reason"], now, row), entry)
+    return Answer(status="ok", result={"tombstoned": True, "pre_tombstoned": deletion.pre_tombstoned})
 
 
 def _on_another_vault(application_ids: list[str], vault_id: str) -> bool:

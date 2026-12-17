@@ -66,6 +66,19 @@ class Delete:
             envelope_sha256=row.envelope_sha256,
         )
 
+    @classmethod
+    def admin(cls, vault: Vault, vault_key: str, reason: str, deleted_at: datetime, command) -> "Delete":
+        """A PersonalID admin's `delete_entry` command (D47)."""
+        return cls(
+            source=DeleteSource.ADMIN,
+            vault=vault,
+            vault_key=vault_key,
+            reason=reason,
+            deleted_at=deleted_at,
+            command_id=command.command_id,
+            issued_by_ref=command.issued_by_ref,
+        )
+
 
 def ok() -> results.Final:
     """A delete's answer (05 §6): it took effect, at once."""
