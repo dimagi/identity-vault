@@ -350,3 +350,19 @@ def test_an_admin_delete_of_a_key_its_application_doesnt_allow_is_args_invalid(p
     (answer,) = run(delete_entry(names, entry.vault_key), provider)
     assert (answer["status"], answer["code"]) == ("rejected", "ARGS_INVALID")
     assert Entry.objects.get().status == "active"
+
+
+def test_admin_deletes_are_never_held(provider, enrolled):
+    """D47: the delete rate limit counts and holds device deletes only, however tight it is."""
+    _, entry, names = enrolled
+    tight = Limits(
+        new_vaults_per_day=50,
+        verify_limit=20,
+        verify_window_hours=24,
+        deletes_per_submitter_hour=1,
+        non_enroller_deletes_per_submitter_day=1,
+    )
+    for vault_key in (entry.vault_key, entry.vault_key[:-12] + "000000000000", entry.vault_key[:-12] + "111111111111"):
+        (answer,) = run(delete_entry(names, vault_key), provider, limits=tight)
+        assert answer["status"] == "ok"
+    assert not Deletion.objects.filter(held_at__isnull=False).exists()

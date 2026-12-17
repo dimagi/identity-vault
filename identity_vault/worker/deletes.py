@@ -1,5 +1,6 @@
-"""Deletes: taking effect (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change to a delete's state
-is made here, under the vault key's lock (`locks.lock_vault_key`), which the caller holds.
+"""Deletes: taking effect and holding (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change to a
+delete's state is made here, under the vault key's lock (`locks.lock_vault_key`), which the caller
+holds.
 
 **A delete takes effect** when the worker processes it, whoever sent it, and is recorded as a
 `Deletion` and in the vault log, naming who sent it: a device delete its submitter's `uaid`, an
@@ -12,14 +13,26 @@ first (`CASE_MISMATCH`); an admin delete names no case (D47).
   stays withdrawn while any of its deletes stands.
 - Every verify parked on the key is answered `ENTRY_WITHDRAWN`, unscored.
 
+**The delete rate limit (D36, D53)** holds a device delete that would be its submitter's
+`deletes_per_submitter_hour + 1`th in a rolling hour (the 11th by default), or, if its submitter
+didn't enrol the entry, their `non_enroller_deletes_per_submitter_day + 1`th such delete in 24 hours
+(the 4th). Every device delete recorded counts, held ones included. Admin deletes never count and
+are never held (D47); a pre-tombstone's enroller isn't known, so it never counts as a non-
+enroller's. The count and the delete are made under the submitter's lock
+(`locks.lock_submitter_deletes`), so two deletes racing on two workers can't both slip under it.
+
+**A held delete** has taken effect, its entry out of matching, but waits for an operator: its action
+has no answer yet (`InboxState.HELD`), and it gives its entry no purge time.
+
 **A withdrawn entry's purge time** is 72 hours (`UNDO_WINDOW`) after the earliest of its standing
-deletes: `purge_time`.
+deletes that isn't held: `purge_time`. An entry whose only standing deletes are held has none.
 """
 
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from identity_vault.config import Limits
 from identity_vault.core.models import (
     ActionType,
     ActorKind,
@@ -30,7 +43,7 @@ from identity_vault.core.models import (
     LogEvent,
     Vault,
 )
-from identity_vault.worker import answers, results
+from identity_vault.worker import answers, locks, results
 
 UNDO_WINDOW = timedelta(hours=72)
 
@@ -85,13 +98,17 @@ def ok() -> results.Final:
     return results.ok({"tombstoned": True})
 
 
-def take_effect(delete: Delete, entry: Entry | None) -> Deletion:
-    """Apply `delete` to its key's `entry` (None if the key has none), and answer the key's parked
-    verifies. Returns the delete's record."""
+def take_effect(delete: Delete, entry: Entry | None, limits: Limits) -> Deletion:
+    """Apply `delete` to its key's `entry` (None if the key has none), holding a device delete over
+    the delete rate limit, and answer the key's parked verifies. Returns the delete's record, whose
+    `held_at` says if it was held."""
     enrolled = entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE
     by_enroller = None
+    held = False
     if delete.source == DeleteSource.DEVICE:
         by_enroller = delete.submitter_uaid == entry.enrolled_by_uaid if enrolled else None
+        locks.lock_submitter_deletes(delete.vault.vault_id, delete.submitter_uaid)
+        held = _over_limit(delete, by_enroller, limits)
     if entry is None:
         entry = _pre_tombstone(delete)
     elif entry.status == Entry.Status.ACTIVE:
@@ -109,11 +126,29 @@ def take_effect(delete: Delete, entry: Entry | None) -> Deletion:
         case_id=delete.case_id,
         reason=delete.reason,
         deleted_at=delete.deleted_at,
+        held_at=delete.deleted_at if held else None,
     )
     _settle(entry)
     _log_delete(delete, LogEvent.Kind.WITHDRAW if enrolled else LogEvent.Kind.PRE_TOMBSTONE)
+    if held:
+        _log_delete(delete, LogEvent.Kind.HOLD)
     answers.discard_parked(delete.vault, delete.vault_key, delete.deleted_at)
     return deletion
+
+
+def _over_limit(delete: Delete, by_enroller: bool | None, limits: Limits) -> bool:
+    """Whether the submitter's earlier device deletes already reach a limit. The caller holds the
+    submitter's lock."""
+    mine = Deletion.objects.filter(
+        vault=delete.vault, source=DeleteSource.DEVICE, submitter_uaid=delete.submitter_uaid
+    )
+    last_hour = mine.filter(deleted_at__gt=delete.deleted_at - timedelta(hours=1)).count()
+    if last_hour >= limits.deletes_per_submitter_hour:
+        return True
+    if by_enroller is not False:
+        return False
+    last_day = mine.filter(by_enroller=False, deleted_at__gt=delete.deleted_at - timedelta(hours=24)).count()
+    return last_day >= limits.non_enroller_deletes_per_submitter_day
 
 
 def _pre_tombstone(delete: Delete) -> Entry:
@@ -135,8 +170,10 @@ def discarded(entry: Entry, now: datetime) -> None:
         entry.save(update_fields=["discarded_enrolment_at"])
 
 
-def purge_time(deletion: Deletion) -> datetime:
-    """When a delete purges its entry: 72 hours after it took effect."""
+def purge_time(deletion: Deletion) -> datetime | None:
+    """When a delete purges its entry: 72 hours after it took effect. None while it is held."""
+    if deletion.is_held:
+        return None
     return deletion.deleted_at + UNDO_WINDOW
 
 
@@ -144,7 +181,8 @@ def _settle(entry: Entry) -> None:
     """Give a withdrawn entry its purge time from its standing deletes."""
     if entry.status != Entry.Status.WITHDRAWN or entry.purged_at is not None:
         return
-    entry.purge_after = min(purge_time(d) for d in _standing(entry))
+    times = [t for d in _standing(entry) if (t := purge_time(d)) is not None]
+    entry.purge_after = min(times) if times else None
     entry.save(update_fields=["purge_after"])
 
 

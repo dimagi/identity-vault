@@ -27,7 +27,8 @@ The worker claims a due row (`attempts.claim`), then works on it in one transact
    - **delete:** checks the entry's case (`CASE_MISMATCH`, flagged), then withdraws the entry, or
      pre-tombstones a key with no entry (`worker.deletes`; D33, D36), and discards the key's parked
      verifies as `ENTRY_WITHDRAWN`. A key already withdrawn or pre-tombstoned stays so, and the
-     delete is recorded too.
+     delete is recorded too. Over the delete rate limit (D53) it is held: it has taken effect, but
+     the row waits, unanswered, for an operator.
 3. **Answers** in the same transaction: the result is kept on the row, the envelope is dropped, the
    vault-log entry is written, and the result is queued for the outbox (`worker.sending`).
 
@@ -75,6 +76,7 @@ logs.register_events(
     "action.retry",
     "action.parked",
     "expiry.done",
+    "delete.held",
 )
 
 PARK_DAYS = resources.limits()["park_days"]
@@ -100,6 +102,11 @@ class Park:
 
 
 @dataclass(frozen=True)
+class Hold:
+    """A device delete over the delete rate limit: it has taken effect, and its answer waits for an
+    operator to release or undo it (D36, D53)."""
+
+
 class Then(enum.Enum):
     """What an answer sets off for the vault key's parked verifies."""
 
@@ -108,7 +115,7 @@ class Then(enum.Enum):
 
 @dataclass(frozen=True)
 class Outcome:
-    answer: Final | Park
+    answer: Final | Park | Hold
     then: Then | None = None
 
 
@@ -307,15 +314,18 @@ def _delete(row: InboxAction, checked: Checked, entry: Entry | None, ctx: Contex
         # already withdrawn entry is checked too, so a wrong delete is flagged either way.
         return Outcome(results.rejected(codes.CASE_MISMATCH))
     delete = deletes.Delete.device(row, checked.vault, checked.record["reason"], ctx.now())
-    deletes.take_effect(delete, entry)
-    return Outcome(deletes.ok())
+    deletion = deletes.take_effect(delete, entry, ctx.limits)
+    return Outcome(Hold() if deletion.is_held else deletes.ok())
 
 
 def _answer(row: InboxAction, outcome: Outcome, ctx: Context, now: datetime) -> None:
     if isinstance(outcome.answer, Park):
         _park(row, outcome.answer)
         return
-    answers.finalize(row, outcome.answer, now)
+    if isinstance(outcome.answer, Hold):
+        _hold(row)
+    else:
+        answers.finalize(row, outcome.answer, now)
     if outcome.then is Then.SCORE_PARKED:
         _score_parked(row, ctx, now)
 
@@ -368,6 +378,13 @@ def _unwrap_with(provider: KeyProvider) -> envelope.Unwrap:
             raise envelope.UnwrapError() from None
 
     return unwrap
+
+
+def _hold(row: InboxAction) -> None:
+    """Keep the delete waiting, unanswered, for an operator; its alert is `delete.held` (D50 A2)."""
+    row.state = InboxState.HELD
+    row.save()
+    log.warning("delete.held", extra=answers.ids(row))
 
 
 def _park(row: InboxAction, park: Park) -> None:

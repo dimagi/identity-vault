@@ -1,14 +1,17 @@
-"""Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once, its key's parked
-verifies discarded, and an entry that stays withdrawn while any of its deletes stands."""
+"""Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once; the delete rate
+limit, per submitter; and an entry that stays withdrawn while any of its deletes stands."""
 
 import json
+import threading
 import uuid
 from datetime import timedelta
 
 import pytest
+from django.db import connection
 from identity_protocols import resources
 from identity_protocols_vectors import matching
 
+from identity_vault.config import Limits
 from identity_vault.core.models import (
     DeleteReason,
     Deletion,
@@ -19,13 +22,18 @@ from identity_vault.core.models import (
 )
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.matching.stub import StubPalmMatcher
+from identity_vault.worker import actions, deletes, intake
+from identity_vault.worker.context import Context
 from tests.builders import (
+    MESSAGE_ID,
     at,
+    body,
     delivered,
     resealed,
     run_step,
     scenario,
     seed_vault,
+    waiting_for_an_advisory_lock,
 )
 
 pytestmark = pytest.mark.django_db
@@ -53,6 +61,16 @@ def results(messages: list[dict]) -> list[tuple]:
     return [(m["result"]["type"], m["result"]["status"], m["result"]["code"]) for m in messages]
 
 
+def limits(per_hour: int = 10, non_enroller_per_day: int = 10) -> Limits:
+    return Limits(
+        new_vaults_per_day=50,
+        verify_limit=20,
+        verify_window_hours=24,
+        deletes_per_submitter_hour=per_hour,
+        non_enroller_deletes_per_submitter_day=non_enroller_per_day,
+    )
+
+
 def send(vector: dict, provider, message: dict | None, when: str, **options) -> list[dict]:
     """A pass at `when`, delivering `message` if there is one."""
     vector["steps"].append({"at": when, **({"deliver": message} if message else {})})
@@ -61,6 +79,14 @@ def send(vector: dict, provider, message: dict | None, when: str, **options) -> 
 
 def first_key() -> str:
     return Entry.objects.order_by("pk").first().vault_key
+
+
+def enrol_another(vector: dict, provider) -> str:
+    """Enrol one more entry for ENROLLER, on the same case; returns its vault key."""
+    vault_key = f"uk-1-{ENROLLER}-{uuid.uuid4()}"
+    message = resealed(VECTOR, ENROL, action_id=f"uk-1-{ENROLLER}-{uuid.uuid4()}", vault_key=vault_key)
+    send(vector, provider, message, vector["steps"][ENROL]["at"])
+    return vault_key
 
 
 def delete_of(vault_key: str, submitter: str = DELETER, **header) -> dict:
@@ -176,3 +202,125 @@ def test_a_pre_tombstone_is_recorded_with_no_enroller(provider):
 def test_the_delete_reasons_are_the_protocols():
     common = json.loads((resources.schemas_dir() / "common.schema.json").read_text())
     assert set(DeleteReason.values) == set(common["$defs"]["delete_reason"]["enum"])
+
+
+# The delete rate limit, per submitter (D36, D53)
+
+
+def test_a_submitters_delete_over_the_hourly_limit_is_held(vector, provider, captured_logs):
+    second = enrol_another(vector, provider)
+    first = send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    assert results(first) == [("delete", "ok", None)]
+    held = delete_of(second)
+    assert send(vector, provider, held, "2027-01-15T09:20:00.000Z", limits=limits(1)) == []
+    row = InboxAction.objects.get(action_id=held["action_id"])
+    assert (row.state, row.status, row.envelope is not None) == ("held", None, True)
+    entry = Entry.objects.get(vault_key=second)
+    assert (entry.status, entry.purge_after) == ("withdrawn", None)
+    assert Deletion.objects.get(vault_key=second).is_held
+    hold = LogEvent.objects.get(kind=LogEvent.Kind.HOLD)
+    assert (hold.action_id, hold.vault_key) == (held["action_id"], second)
+    assert [r["action_id"] for r in captured_logs.records if r["event"] == "delete.held"] == [held["action_id"]]
+
+
+def test_the_hour_is_rolling_not_by_the_clock(vector, provider):
+    second, third = enrol_another(vector, provider), enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:50:00.000Z", limits=limits(1))
+    # 10:10 is another clock hour, but within the rolling hour of 09:50.
+    assert send(vector, provider, delete_of(second), "2027-01-15T10:10:00.000Z", limits=limits(1)) == []
+    # 10:50:01 is more than an hour after 09:50, but not after the held 10:10, which counts.
+    assert send(vector, provider, delete_of(third), "2027-01-15T10:50:01.000Z", limits=limits(1)) == []
+
+
+def test_another_submitters_deletes_dont_count(vector, provider):
+    second = enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    other = send(vector, provider, delete_of(second, OTHER), "2027-01-15T09:20:00.000Z", limits=limits(1))
+    assert results(other) == [("delete", "ok", None)]
+
+
+def test_repeated_deletes_still_count(vector, provider):
+    second = enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(2))
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:11:00.000Z", limits=limits(2))  # a repeat
+    assert send(vector, provider, delete_of(second), "2027-01-15T09:12:00.000Z", limits=limits(2)) == []
+
+
+def test_a_non_enrollers_deletes_over_the_daily_limit_are_held(vector, provider):
+    second, third = enrol_another(vector, provider), enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(10, 1))
+    assert send(vector, provider, delete_of(second), "2027-01-15T12:10:00.000Z", limits=limits(10, 1)) == []
+    # The enroller's own delete isn't a non-enroller's.
+    own = send(vector, provider, delete_of(third, ENROLLER), "2027-01-15T12:20:00.000Z", limits=limits(10, 1))
+    assert results(own) == [("delete", "ok", None)]
+
+
+def test_a_held_delete_discards_the_keys_parked_verifies(vector, provider):
+    second = enrol_another(vector, provider)
+    RegisteredModel.objects.all().delete()
+    verify = resealed(VECTOR, VERIFY, action_id=f"uk-1-{DELETER}-{uuid.uuid4()}", vault_key=second)
+    assert send(vector, provider, verify, "2027-01-15T09:05:00.000Z") == []
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    answered = send(vector, provider, delete_of(second), "2027-01-15T09:20:00.000Z", limits=limits(1))
+    assert results(answered) == [("verify", "rejected", "ENTRY_WITHDRAWN")]
+
+
+def test_pre_tombstones_count_and_can_be_held(vector, provider):
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    no_entry = f"uk-1-{ENROLLER}-{uuid.uuid4()}"
+    assert send(vector, provider, delete_of(no_entry), "2027-01-15T09:20:00.000Z", limits=limits(1)) == []
+    deletion = Deletion.objects.get(vault_key=no_entry)
+    assert (deletion.pre_tombstoned, deletion.is_held) == (True, True)
+    assert Entry.objects.get(vault_key=no_entry).status == "pre_tombstone"
+
+
+def test_a_refused_delete_doesnt_count(vector, provider):
+    second = enrol_another(vector, provider)
+    send(vector, provider, delete_of(first_key(), **another_case()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    allowed = send(vector, provider, delete_of(second), "2027-01-15T09:20:00.000Z", limits=limits(1))
+    assert results(allowed) == [("delete", "ok", None)]
+
+
+def test_two_deletes_racing_on_two_workers_cant_both_slip_under_the_limit(committing_db, tmp_path, monkeypatch):
+    """The first worker pauses after counting, holding the submitter's lock; the test goes on only
+    once PostgreSQL shows the second waiting for that lock, so it fails if the lock is gone."""
+    provider = LocalKeyProvider(tmp_path / "keys")
+    vector = scenario(VECTOR)
+    seed_vault(vector, provider)
+    run_step(vector, ENROL, provider)
+    second = enrol_another(vector, provider)
+    for message in (delete_of(first_key()), delete_of(second)):
+        intake.ingest(body(message), message_id=MESSAGE_ID)
+    when = at("2027-01-15T09:10:00.000Z")
+    paused, release_it, errors = threading.Event(), threading.Event(), []
+    real = deletes._over_limit
+
+    def hold(*args):
+        over = real(*args)
+        paused.set()
+        release_it.wait(timeout=10)
+        return over
+
+    monkeypatch.setattr(deletes, "_over_limit", hold)
+
+    def work(pk):
+        try:
+            actions.process(pk, Context(provider=provider, clock=lambda: when, limits=limits(1)))
+        except Exception as error:  # noqa: BLE001 - reported by the assertion below
+            errors.append(error)
+        finally:
+            connection.close()
+
+    pks = list(InboxAction.objects.filter(action_type__isnull=True).order_by("pk").values_list("pk", flat=True))
+    threads = [threading.Thread(target=work, args=(pk,)) for pk in pks]
+    threads[0].start()
+    assert paused.wait(timeout=10)
+    threads[1].start()
+    try:
+        assert waiting_for_an_advisory_lock(), "the second delete never waited for the submitter's lock"
+    finally:
+        release_it.set()
+        for thread in threads:
+            thread.join(timeout=20)
+    assert errors == []
+    assert sorted(InboxAction.objects.filter(pk__in=pks).values_list("state", flat=True)) == ["final", "held"]

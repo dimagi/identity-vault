@@ -169,7 +169,7 @@ def _delete_entry(row: InboxCommand, args: dict, ctx: Context, now: datetime) ->
         return rejected(codes.ARGS_INVALID)
     locks.lock_vault_key(vault.vault_id, vault_key)
     entry = Entry.objects.filter(vault=vault, vault_key=vault_key).first()
-    deletion = deletes.take_effect(deletes.Delete.admin(vault, vault_key, args["reason"], now, row), entry)
+    deletion = deletes.take_effect(deletes.Delete.admin(vault, vault_key, args["reason"], now, row), entry, ctx.limits)
     return Answer(status="ok", result={"tombstoned": True, "pre_tombstoned": deletion.pre_tombstoned})
 
 
