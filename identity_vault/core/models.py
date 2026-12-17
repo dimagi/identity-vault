@@ -16,7 +16,10 @@ What is fixed here is the shape every later unit relies on:
   (`FlagNotice`); each vault's Applications and their ID schemes (`Application`); and the models a
   vault scores with (`RegisteredModel`, written by V2's `register_model`);
 - an `OutgoingMessage` is a message for PersonalID, written in the same transaction as the change it
-  reports and deleted once the outbox has taken it, so a result is never lost to a failed send.
+  reports and deleted once the outbox has taken it, so a result is never lost to a failed send;
+- an `OperatorDecision` is something an operator asked the worker to do, such as drain the inbox's
+  dead-letter queue (08 §5.1, §5.3). Only the operator's database login may write it; the worker only
+  reads it, and records carrying it out in a `DecisionRun` of its own (04 I1a grants).
 
 Invariants are database constraints, not Django validators: formats come from `ids.py`, and choices
 are checked in the database too, so a value the code doesn't know can't slip past the constraints
@@ -306,6 +309,7 @@ class LogKind(models.TextChoices):
     UNDO = "undo"
     PURGE = "purge"
     VAULT_REMOVED = "vault_removed"
+    DRAIN = "drain"
 
 
 class ActorKind(models.TextChoices):
@@ -728,3 +732,40 @@ class OutgoingMessage(models.Model):
                 name="outgoing_message_type_known", condition=_one_of("message_type", OutgoingType)
             ),
         ]
+
+
+class DecisionKind(models.TextChoices):
+    DRAIN_INBOX_DLQ = "drain_inbox_dlq"
+
+
+class OperatorDecision(models.Model):
+    """An operator's request to the worker (08 §5.1), written by the operator's database login and
+    only read by the worker's. Draining the inbox's dead-letter queue is the first (08 §5.3); V1d adds
+    releasing held deletes and undoing them."""
+
+    Kind = DecisionKind
+
+    decision_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    kind = models.CharField(max_length=32, choices=DecisionKind.choices)
+    # The operator's IAM role session name, as the vault log records an operator (R8).
+    requested_by = models.CharField(max_length=128)
+    requested_at = models.DateTimeField(db_default=Now(), editable=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(name="operator_decision_kind_known", condition=_one_of("kind", DecisionKind)),
+        ]
+
+    def __str__(self) -> str:
+        return str(self.decision_id)
+
+
+class DecisionRun(models.Model):
+    """The worker carrying out one operator decision, once: claimed by creating this row."""
+
+    decision = models.OneToOneField(OperatorDecision, on_delete=models.PROTECT, related_name="run")
+    claimed_at = models.DateTimeField()
+    finished_at = models.DateTimeField(null=True, blank=True)
+    # For a drain: the messages taken into the inbox, and those left on the dead-letter queue.
+    taken = models.PositiveIntegerField(default=0)
+    left = models.PositiveIntegerField(default=0)

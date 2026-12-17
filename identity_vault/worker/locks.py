@@ -8,6 +8,9 @@ yet: a vault key with no entry, or the count of vaults created today.
   and is resumed by the enrolment, or sees the entry and is scored.
 - `lock_new_vaults`: `create_vault`'s count of new vaults and its creation, one at a time, so the daily
   cap holds (D51).
+- `drain_lock`: one dead-letter drain at a time. It is held by the database session rather than a
+  transaction, since a drain commits as it goes, and a worker that dies releases it with its
+  connection.
 
 Lock order, wherever more than one is taken: the inbox row being processed, then the vault key's lock,
 then that key's parked rows, each as it is reached. Expiry takes the vault key's lock before its row.
@@ -16,12 +19,15 @@ Two vault keys can share a lock only by a hash collision, which costs a little w
 """
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from django.db import connection
 
 # Advisory-lock namespaces (the first of the two keys), so these never collide with other locks.
 _VAULT_KEY = 0x564B  # "VK"
 _NEW_VAULTS = 0x4E56  # "NV"
+_DRAIN = 0x444C  # "DL"
 
 
 def lock_vault_key(vault_id: str, vault_key: str) -> None:
@@ -38,3 +44,17 @@ def _lock(namespace: int, key: int) -> None:
         raise RuntimeError("a transaction lock needs a transaction")
     with connection.cursor() as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [namespace, key])
+
+
+@contextmanager
+def drain_lock() -> Iterator[bool]:
+    """Yields whether this worker holds the drain's lock; another worker may hold it already."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s, %s)", [_DRAIN, 0])
+        held = cursor.fetchone()[0]
+    try:
+        yield held
+    finally:
+        if held:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s, %s)", [_DRAIN, 0])

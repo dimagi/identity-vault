@@ -3,7 +3,7 @@
     manage.py vault_worker [--once]
 
 It runs until SIGTERM or SIGINT, then finishes the action or command in hand, and exits 0 once the
-pass's inbox long poll or send has returned too (`worker.loop`). ECS sends SIGTERM on a
+pass's inbox long poll, drain batch or send has returned too (`worker.loop`). ECS sends SIGTERM on a
 deploy, so the task's stop timeout allows that: 30 seconds (04 I1b). `--once` runs a single pass
 without waiting on the inbox, for a check by hand.
 """

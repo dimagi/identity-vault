@@ -32,6 +32,7 @@ def queues(settings):
             name: sqs.create_queue(QueueName=queue)["QueueUrl"]
             for name, queue in (
                 ("inbox", settings.VAULT.inbox_queue),
+                ("dlq", settings.VAULT.inbox_dlq_queue),
                 ("outbox", settings.VAULT.outbox_queue),
             )
         }
@@ -49,7 +50,7 @@ def vault(tmp_path):
 def worker(queues, provider, when) -> Worker:
     sqs, _ = queues
     ctx = Context(provider=provider, outbox=Outbox(sqs), clock=lambda: when)
-    return Worker(ctx, inbox=InboxQueue(sqs))
+    return Worker(ctx, inbox=InboxQueue(sqs), dlq=InboxQueue(sqs, dead_letter=True))
 
 
 def sent(queues) -> list[dict]:
