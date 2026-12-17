@@ -21,9 +21,13 @@ No other wildcard is accepted: the value becomes an `ArnLike` condition on every
 statement, which can never be changed afterwards (`keys/policies.py`). So `role/*`, or a path-less
 pattern that some other role could match, would be fixed into every key.
 
-The action worker's limits (04 V1c, D51) are OPS6 values with defaults until they are set, in every
-environment: new vaults per rolling 24 hours (`VAULT_NEW_VAULTS_PER_DAY`), and scored verifies per
-vault key (`VAULT_VERIFY_LIMIT`) per window (`VAULT_VERIFY_WINDOW_HOURS`).
+The action worker's limits are OPS6 values with defaults until they are set, in every environment:
+- new vaults per rolling 24 hours (`VAULT_NEW_VAULTS_PER_DAY`; 04 V1c, D51);
+- scored verifies per vault key (`VAULT_VERIFY_LIMIT`) per window (`VAULT_VERIFY_WINDOW_HOURS`; D51);
+- the delete rate limit, per submitter (04 V1d; D36, D53): device deletes per rolling hour
+  (`VAULT_DELETES_PER_SUBMITTER_HOUR`), and deletes of entries the submitter didn't enrol per
+  rolling 24 hours (`VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY`). A delete over either is held
+  for an operator.
 
 A refusal is raised as a `ConfigError` naming the setting and a fixed problem, never a value.
 """
@@ -103,23 +107,29 @@ class KmsRoles:
         return f"arn:{self.partition}:iam::{self.account_id}:root"
 
 
-# The action worker's limits: (default, lowest, highest). The defaults are D51's; the bounds only
-# refuse a value that can't be meant.
+# The action worker's limits: (default, lowest, highest). The defaults are D51's and D53's; the
+# bounds only refuse a value that can't be meant. A non-enroller's single delete must never be held,
+# so that limit is at least 1.
 LIMITS = {
     "VAULT_NEW_VAULTS_PER_DAY": (50, 0, 1000),
     "VAULT_VERIFY_LIMIT": (20, 1, 10_000),
     "VAULT_VERIFY_WINDOW_HOURS": (24, 1, 720),
+    "VAULT_DELETES_PER_SUBMITTER_HOUR": (10, 1, 10_000),
+    "VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY": (3, 1, 10_000),
 }
 
 
 @dataclass(frozen=True)
 class Limits:
-    """How many new vaults the vault creates per rolling 24 hours, and how many verifies of one vault
-    key it scores per window (04 V1c, D51)."""
+    """How many new vaults the vault creates per rolling 24 hours, how many verifies of one vault key
+    it scores per window (04 V1c, D51), and how many device deletes one submitter may make before the
+    next is held (04 V1d, D53)."""
 
     new_vaults_per_day: int
     verify_limit: int
     verify_window_hours: int
+    deletes_per_submitter_hour: int = LIMITS["VAULT_DELETES_PER_SUBMITTER_HOUR"][0]
+    non_enroller_deletes_per_submitter_day: int = LIMITS["VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY"][0]
 
 
 @dataclass(frozen=True)
@@ -216,6 +226,8 @@ def _limits(env: Mapping[str, str]) -> Limits:
         new_vaults_per_day=values["VAULT_NEW_VAULTS_PER_DAY"],
         verify_limit=values["VAULT_VERIFY_LIMIT"],
         verify_window_hours=values["VAULT_VERIFY_WINDOW_HOURS"],
+        deletes_per_submitter_hour=values["VAULT_DELETES_PER_SUBMITTER_HOUR"],
+        non_enroller_deletes_per_submitter_day=values["VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY"],
     )
 
 
