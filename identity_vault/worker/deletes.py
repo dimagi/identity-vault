@@ -1,0 +1,158 @@
+"""Deletes: taking effect (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change to a delete's state
+is made here, under the vault key's lock (`locks.lock_vault_key`), which the caller holds.
+
+**A delete takes effect** when the worker processes it, whoever sent it, and is recorded as a
+`Deletion` and in the vault log, naming who sent it: a device delete its submitter's `uaid`, an
+admin delete PersonalID's admin by primary key (R8). A device delete's case is checked by the caller
+first (`CASE_MISMATCH`); an admin delete names no case (D47).
+- An **active entry** is withdrawn: it leaves matching at once and keeps its key material until it
+  is purged.
+- A vault key with **no entry** is pre-tombstoned, so a later enrolment is discarded (D33).
+- A key **already withdrawn or pre-tombstoned** stays so, and the delete is recorded too. An entry
+  stays withdrawn while any of its deletes stands.
+- Every verify parked on the key is answered `ENTRY_WITHDRAWN`, unscored.
+
+**A withdrawn entry's purge time** is 72 hours (`UNDO_WINDOW`) after the earliest of its standing
+deletes: `purge_time`.
+"""
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from identity_vault.core.models import (
+    ActionType,
+    ActorKind,
+    DeleteSource,
+    Deletion,
+    Entry,
+    InboxAction,
+    LogEvent,
+    Vault,
+)
+from identity_vault.worker import answers, results
+
+UNDO_WINDOW = timedelta(hours=72)
+
+
+@dataclass(frozen=True)
+class Delete:
+    """One delete as its sender asked for it. Build it with `device` or `admin`."""
+
+    source: str
+    vault: Vault
+    vault_key: str
+    reason: str
+    deleted_at: datetime
+    action_id: str | None = None
+    submitter_uaid: str | None = None
+    case_id: str | None = None
+    envelope_sha256: str | None = None
+    command_id: uuid.UUID | None = None
+    issued_by_ref: str | None = None
+
+    @classmethod
+    def device(cls, row: InboxAction, vault: Vault, reason: str, deleted_at: datetime) -> "Delete":
+        """A device's delete action, checked by the action processor."""
+        return cls(
+            source=DeleteSource.DEVICE,
+            vault=vault,
+            vault_key=row.vault_key,
+            reason=reason,
+            deleted_at=deleted_at,
+            action_id=row.action_id,
+            submitter_uaid=row.submitter_uaid,
+            case_id=row.case_id,
+            envelope_sha256=row.envelope_sha256,
+        )
+
+
+def ok() -> results.Final:
+    """A delete's answer (05 §6): it took effect, at once."""
+    return results.ok({"tombstoned": True})
+
+
+def take_effect(delete: Delete, entry: Entry | None) -> Deletion:
+    """Apply `delete` to its key's `entry` (None if the key has none), and answer the key's parked
+    verifies. Returns the delete's record."""
+    enrolled = entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE
+    by_enroller = None
+    if delete.source == DeleteSource.DEVICE:
+        by_enroller = delete.submitter_uaid == entry.enrolled_by_uaid if enrolled else None
+    if entry is None:
+        entry = _pre_tombstone(delete)
+    elif entry.status == Entry.Status.ACTIVE:
+        entry.status, entry.withdrawn_at = Entry.Status.WITHDRAWN, delete.deleted_at
+        entry.save(update_fields=["status", "withdrawn_at"])
+    deletion = Deletion.objects.create(
+        vault=delete.vault,
+        vault_key=delete.vault_key,
+        source=delete.source,
+        action_id=delete.action_id,
+        command_id=delete.command_id,
+        submitter_uaid=delete.submitter_uaid,
+        by_enroller=by_enroller,
+        pre_tombstoned=not enrolled,
+        case_id=delete.case_id,
+        reason=delete.reason,
+        deleted_at=delete.deleted_at,
+    )
+    _settle(entry)
+    _log_delete(delete, LogEvent.Kind.WITHDRAW if enrolled else LogEvent.Kind.PRE_TOMBSTONE)
+    answers.discard_parked(delete.vault, delete.vault_key, delete.deleted_at)
+    return deletion
+
+
+def _pre_tombstone(delete: Delete) -> Entry:
+    return Entry.objects.create(
+        vault=delete.vault,
+        vault_key=delete.vault_key,
+        status=Entry.Status.PRE_TOMBSTONE,
+        case_id=delete.case_id,
+        delete_action_id=delete.action_id,
+        deleted_at=delete.deleted_at,
+        created_at=delete.deleted_at,
+    )
+
+
+def discarded(entry: Entry, now: datetime) -> None:
+    """Record that `entry`, a pre-tombstone, has discarded an enrolment for its key."""
+    if entry.discarded_enrolment_at is None:
+        entry.discarded_enrolment_at = now
+        entry.save(update_fields=["discarded_enrolment_at"])
+
+
+def purge_time(deletion: Deletion) -> datetime:
+    """When a delete purges its entry: 72 hours after it took effect."""
+    return deletion.deleted_at + UNDO_WINDOW
+
+
+def _settle(entry: Entry) -> None:
+    """Give a withdrawn entry its purge time from its standing deletes."""
+    if entry.status != Entry.Status.WITHDRAWN or entry.purged_at is not None:
+        return
+    entry.purge_after = min(purge_time(d) for d in _standing(entry))
+    entry.save(update_fields=["purge_after"])
+
+
+def _standing(entry: Entry):
+    return Deletion.objects.filter(vault=entry.vault, vault_key=entry.vault_key).standing()
+
+
+def _log_delete(delete: Delete, kind: str) -> None:
+    if delete.source == DeleteSource.DEVICE:
+        actor = {"actor_kind": ActorKind.UAID, "actor_ref": delete.submitter_uaid}
+    else:
+        actor = {"actor_kind": ActorKind.PERSONALID_ADMIN, "actor_ref": delete.issued_by_ref}
+    LogEvent.objects.create(
+        vault=delete.vault,
+        kind=kind,
+        action_type=ActionType.DELETE,
+        action_id=delete.action_id,
+        command_id=delete.command_id,
+        vault_key=delete.vault_key,
+        envelope_sha256=delete.envelope_sha256,
+        case_id=delete.case_id,
+        reason=delete.reason,
+        **actor,
+    )

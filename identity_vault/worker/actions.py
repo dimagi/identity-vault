@@ -1,4 +1,4 @@
-"""Processing an inbox action, once (04 V1c; 05 §7.2-§7.3; 07 §6.2).
+"""Processing an inbox action, once (04 V1c, V1d; 05 §7.2-§7.3; 07 §6.2).
 
 The worker claims a due row (`attempts.claim`), then works on it in one transaction holding the row:
 
@@ -24,8 +24,10 @@ The worker claims a due row (`attempts.claim`), then works on it in one transact
      enrolment arrives, and with no registered model until the model is registered (V2) (D33). Over
      the verify limit it is `RATE_LIMITED` (D51); otherwise it is scored by its modality's matcher,
      and its samples go with the envelope;
-   - **delete:** with no entry, pre-tombstones the key, and discards its parked verifies as
-     `ENTRY_WITHDRAWN` (D33). A delete of an existing entry is V1d's, and until then is `error` (D51).
+   - **delete:** checks the entry's case (`CASE_MISMATCH`, flagged), then withdraws the entry, or
+     pre-tombstones a key with no entry (`worker.deletes`; D33, D36), and discards the key's parked
+     verifies as `ENTRY_WITHDRAWN`. A key already withdrawn or pre-tombstoned stays so, and the
+     delete is recorded too.
 3. **Answers** in the same transaction: the result is kept on the row, the envelope is dropped, the
    vault-log entry is written, and the result is queued for the outbox (`worker.sending`).
 
@@ -55,7 +57,6 @@ from identity_vault.core.models import (
     InboxAction,
     InboxState,
     KeyRecord,
-    LogEvent,
     RegisteredModel,
     Vault,
     WaitingFor,
@@ -64,12 +65,17 @@ from identity_vault.core.vault_keys import current_key
 from identity_vault.keys import DecryptFailed, KeyProvider
 from identity_vault.keys.entries import SealedTemplates, open_templates, seal_templates
 from identity_vault.matching import MatcherRefused
-from identity_vault.worker import answers, attempts, codes, locks, results
+from identity_vault.worker import answers, attempts, codes, deletes, locks, results
 from identity_vault.worker.context import Context
 from identity_vault.worker.results import Final
 
 log = logging.getLogger("identity_vault.actions")
-logs.register_events("action.failed", "action.retry", "action.parked", "expiry.done")
+logs.register_events(
+    "action.failed",
+    "action.retry",
+    "action.parked",
+    "expiry.done",
+)
 
 PARK_DAYS = resources.limits()["park_days"]
 # What an enrolment's record keeps when sealed (05 §3.1): anything else in it is discarded.
@@ -93,11 +99,11 @@ class Park:
     waiting_for: str
 
 
+@dataclass(frozen=True)
 class Then(enum.Enum):
     """What an answer sets off for the vault key's parked verifies."""
 
     SCORE_PARKED = "score_parked"  # an enrolment arrived
-    DISCARD_PARKED = "discard_parked"  # a delete pre-tombstoned the key
 
 
 @dataclass(frozen=True)
@@ -215,7 +221,9 @@ def _open(row: InboxAction, ctx: Context) -> Checked | Final:
 
 def _enrol(row: InboxAction, checked: Checked, entry: Entry | None, ctx: Context) -> Outcome:
     if entry is not None and entry.status == Entry.Status.PRE_TOMBSTONE:
-        # The delete came first (D33). The templates are discarded with the envelope.
+        # The delete came first (D33). The templates are discarded with the envelope, and the
+        # pre-tombstone records it: undoing the delete can't bring them back.
+        deletes.discarded(entry, ctx.now())
         same_case = entry.case_id is None or entry.case_id == row.case_id
         return Outcome(results.rejected(codes.ENTRY_WITHDRAWN if same_case else codes.CASE_MISMATCH))
     if entry is not None:
@@ -294,32 +302,13 @@ def _sealed(entry: Entry) -> SealedTemplates:
 
 
 def _delete(row: InboxAction, checked: Checked, entry: Entry | None, ctx: Context) -> Outcome:
-    if entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE:
-        return Outcome(results.failed())  # deleting an entry is V1d's; until then, `error` (D51)
-    if entry is None:
-        Entry.objects.create(
-            vault=checked.vault,
-            vault_key=row.vault_key,
-            status=Entry.Status.PRE_TOMBSTONE,
-            case_id=row.case_id,
-            delete_action_id=row.action_id,
-            deleted_at=ctx.now(),
-            created_at=ctx.now(),
-        )
-        LogEvent.objects.create(
-            vault=checked.vault,
-            kind=LogEvent.Kind.PRE_TOMBSTONE,
-            actor_kind=LogEvent.ActorKind.UAID,
-            actor_ref=row.submitter_uaid,
-            action_type=ActionType.DELETE,
-            action_id=row.action_id,
-            vault_key=row.vault_key,
-            envelope_sha256=row.envelope_sha256,
-            case_id=row.case_id,
-            reason=checked.record["reason"],
-        )
-    # A delete never parks; the key's parked verifies are discarded unscored (D33).
-    return Outcome(results.ok({"tombstoned": True}), then=Then.DISCARD_PARKED)
+    if entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE and entry.case_id != row.case_id:
+        # A guard against a delete pointing at the wrong entry, not a security control (D36). An
+        # already withdrawn entry is checked too, so a wrong delete is flagged either way.
+        return Outcome(results.rejected(codes.CASE_MISMATCH))
+    delete = deletes.Delete.device(row, checked.vault, checked.record["reason"], ctx.now())
+    deletes.take_effect(delete, entry)
+    return Outcome(deletes.ok())
 
 
 def _answer(row: InboxAction, outcome: Outcome, ctx: Context, now: datetime) -> None:
@@ -329,8 +318,6 @@ def _answer(row: InboxAction, outcome: Outcome, ctx: Context, now: datetime) -> 
     answers.finalize(row, outcome.answer, now)
     if outcome.then is Then.SCORE_PARKED:
         _score_parked(row, ctx, now)
-    elif outcome.then is Then.DISCARD_PARKED:
-        answers.discard_parked(row.vault, row.vault_key, now)
 
 
 def _score_parked(enrolment: InboxAction, ctx: Context, now: datetime) -> None:

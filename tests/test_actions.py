@@ -304,20 +304,6 @@ def test_a_window_later_the_key_can_be_verified_again(provider):
     assert second.status == "ok"
 
 
-def test_a_delete_of_an_existing_entry_is_error_until_v1d(provider):
-    """D51: deleting an entry is V1d's; until then the vault answers `error`, and the entry stays."""
-    vector = scenario("vault-delete-case-mismatch")
-    seed_vault(vector, provider)
-    run_step(vector, 0, provider)
-    (answer,) = run_step(vector, 1, provider)
-    assert (answer["result"]["type"], answer["result"]["status"], answer["result"]["code"]) == (
-        "delete",
-        "error",
-        None,
-    )
-    assert Entry.objects.get().status == "active"
-
-
 def test_every_action_of_every_type_has_a_vault_log_entry(provider):
     """Rejected, parked-then-expired, pre-tombstoning and scored actions alike."""
     seed_vault(scenario("results-left-entry-left-samples"), provider)
