@@ -142,8 +142,10 @@ def test_the_worker_holds_nothing_its_selfcheck_refuses():
 def test_the_operators_drain_request_runs_under_its_grants(aws_world):
     with as_login(grants.OPERATOR, OPERATOR_ROLE):
         call_command("vault_request_drain")
-    assert OperatorDecision.objects.get().kind == "drain_inbox_dlq"
-    assert LogEvent.objects.get().kind == LogEvent.Kind.DRAIN
+    decision = OperatorDecision.objects.get()
+    assert decision.kind == "drain_inbox_dlq"
+    event = LogEvent.objects.get()
+    assert (event.kind, event.decision_id) == (LogEvent.Kind.DRAIN, decision.decision_id)
 
 
 def test_the_operator_reads_and_changes_nothing_else(vault_with_a_log_event):
