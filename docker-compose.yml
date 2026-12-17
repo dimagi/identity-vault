@@ -1,6 +1,7 @@
 # The vault's local harness: Postgres, the moto server for SQS and S3, and the vault itself.
 #
 #   make up      start db and moto, then run migrations and the self-check in the vault image
+#   make worker  then run the action worker against them, until stopped
 #   make test    start db, then run the tests on this machine
 #
 # Everything here is local-only. The database password is a throwaway, and the AWS credentials are
@@ -45,7 +46,7 @@ services:
       timeout: 3s
       retries: 20
 
-  vault:
+  vault: &vault
     build: .
     environment:
       VAULT_ENVIRONMENT: local
@@ -65,6 +66,13 @@ services:
       moto:
         condition: service_healthy
     command: ["sh", "-c", "python manage.py migrate --noinput && python manage.py vault_selfcheck --setup-local"]
+
+  # The action worker, on the same database, queues and keys. Only with `--profile worker`.
+  worker:
+    <<: *vault
+    profiles: [worker]
+    command: ["python", "manage.py", "vault_worker"]
+    stop_grace_period: 30s
 
 volumes:
   db-data:
