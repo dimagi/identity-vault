@@ -1,6 +1,6 @@
-"""Deletes: taking effect, holding and purging (04 V1d; 05 §5, §7.3; D33, D36, D47, D53). Every change
-to a delete's state is made here, under the vault key's lock (`locks.lock_vault_key`), which the
-caller holds.
+"""Deletes: taking effect, holding, releasing and purging (04 V1d; 05 §5, §7.3; D33, D36, D47, D53).
+Every change to a delete's state is made here, under the vault key's lock (`locks.lock_vault_key`),
+which the caller holds.
 
 **A delete takes effect** when the worker processes it, whoever sent it, and is recorded as a
 `Deletion` and in the vault log, naming who sent it: a device delete its submitter's `uaid`, an
@@ -16,18 +16,19 @@ first (`CASE_MISMATCH`); an admin delete names no case (D47).
 **The delete rate limit (D36, D53)** holds a device delete that would be its submitter's
 `deletes_per_submitter_hour + 1`th in a rolling hour (the 11th by default), or, if its submitter
 didn't enrol the entry, their `non_enroller_deletes_per_submitter_day + 1`th such delete in 24 hours
-(the 4th). Every device delete recorded counts, held ones included. Admin deletes never count and
-are never held (D47); a pre-tombstone's enroller isn't known, so it never counts as a non-
+(the 4th). Every device delete recorded counts, held and released ones included. Admin deletes never
+count and are never held (D47); a pre-tombstone's enroller isn't known, so it never counts as a non-
 enroller's. The count and the delete are made under the submitter's lock
 (`locks.lock_submitter_deletes`), so two deletes racing on two workers can't both slip under it.
 
 **A held delete** has taken effect, its entry out of matching, but waits for an operator: its action
-has no answer yet (`InboxState.HELD`), and it gives its entry no purge time.
+has no answer yet (`InboxState.HELD`), and it gives its entry no purge time. An operator
+**releases** it (`release`): it is answered `ok`, as of when it took effect, and joins the purge.
 
 **The purge** (`purge_due`), a step in each pass, removes a withdrawn entry's wrapped data key,
 nonce and ciphertext together, so its templates can't be recovered (05 §5). An entry's purge time is
-72 hours (`UNDO_WINDOW`) after the earliest of its standing deletes that isn't held: `purge_time`.
-An entry whose only standing deletes are held has none.
+72 hours (`UNDO_WINDOW`) after the earliest of its standing deletes that isn't held, or the release
+time if that is later: `purge_time`. An entry whose only standing deletes are held has none.
 
 **Alarms** (`report_overdue`), each pass: `purge.overdue`, entries still holding key material an
 hour past their purge time, and `delete.held_overdue`, deletes held over 7 days. Neither acts by
@@ -47,11 +48,14 @@ from identity_vault.config import Limits
 from identity_vault.core.models import (
     ActionType,
     ActorKind,
+    DecisionRun,
     DeleteSource,
     Deletion,
     Entry,
     InboxAction,
+    InboxState,
     LogEvent,
+    OperatorDecision,
     Vault,
 )
 from identity_vault.worker import answers, locks, results
@@ -63,6 +67,8 @@ HELD_TOO_LONG = timedelta(days=7)
 
 log = logging.getLogger("identity_vault.deletes")
 logs.register_events("purge.done", "purge.overdue", "delete.held_overdue")
+
+Outcome = DecisionRun.Outcome
 
 
 @dataclass(frozen=True)
@@ -188,10 +194,12 @@ def discarded(entry: Entry, now: datetime) -> None:
 
 
 def purge_time(deletion: Deletion) -> datetime | None:
-    """When a delete purges its entry: 72 hours after it took effect. None while it is held."""
+    """When a delete purges its entry: 72 hours after it took effect, or when it was released if that
+    is later. None while it is held."""
     if deletion.is_held:
         return None
-    return deletion.deleted_at + UNDO_WINDOW
+    window_ends = deletion.deleted_at + UNDO_WINDOW
+    return max(window_ends, deletion.released_at) if deletion.released_at else window_ends
 
 
 def _settle(entry: Entry) -> None:
@@ -205,6 +213,43 @@ def _settle(entry: Entry) -> None:
 
 def _standing(entry: Entry):
     return Deletion.objects.filter(vault=entry.vault, vault_key=entry.vault_key).standing()
+
+
+def release(deletion: Deletion, now: datetime, decision: OperatorDecision) -> str:
+    """Release a held delete: answer it `ok` and let it join the purge."""
+    if not deletion.is_held:
+        return Outcome.NOT_HELD
+    deletion.released_at = now
+    deletion.save(update_fields=["released_at"])
+    _settle(_entry(deletion))
+    _answer_held(deletion)
+    _log_decision(LogEvent.Kind.RELEASE, deletion, decision)
+    return Outcome.RELEASED
+
+
+def _entry(deletion: Deletion) -> Entry:
+    return Entry.objects.select_for_update().get(vault=deletion.vault, vault_key=deletion.vault_key)
+
+
+def _answer_held(deletion: Deletion) -> None:
+    """Answer a held delete `ok`, as of when it took effect: its entry left matching then."""
+    row = InboxAction.objects.select_for_update().get(action_id=deletion.action_id, state=InboxState.HELD)
+    answers.finalize(row, ok(), deletion.deleted_at)
+
+
+def _log_decision(kind: str, deletion: Deletion, decision: OperatorDecision) -> None:
+    LogEvent.objects.create(
+        vault=deletion.vault,
+        kind=kind,
+        action_type=ActionType.DELETE,
+        actor_kind=ActorKind.OPERATOR,
+        actor_ref=decision.requested_by,
+        action_id=deletion.action_id,
+        command_id=deletion.command_id,
+        vault_key=deletion.vault_key,
+        reason=decision.reason,
+        decision_id=decision.decision_id,
+    )
 
 
 def _log_delete(delete: Delete, kind: str) -> None:

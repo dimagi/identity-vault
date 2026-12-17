@@ -8,9 +8,10 @@ every login but the owner, which could disable them (04 I1a). The two others:
   forge one, and records carrying each out in `core_decisionrun`. It deletes only the outgoing
   messages the outbox has taken.
 - **The operator's login** only records decisions and their vault-log entries
-  (`vault_request_drain`). It may read back only the columns its own inserts return, since Django
-  sends `INSERT … RETURNING` for the primary key and every column with a database default, and
-  PostgreSQL refuses `RETURNING` without `SELECT` on them. It reads nothing else.
+  (`vault_request_drain`, `vault_release_held`). It may read back only the columns its own inserts
+  return, since Django sends `INSERT … RETURNING` for the primary key and every column with a
+  database default, and PostgreSQL refuses `RETURNING` without `SELECT` on them. It reads nothing
+  else.
 
 `statements` gives the GRANTs that I1a's setup task runs. The tests run the worker and the operator's
 commands under them (`tests/test_grants.py`). `WORKER_REFUSED` is what the worker's login must never

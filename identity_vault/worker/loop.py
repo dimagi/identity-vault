@@ -6,6 +6,8 @@ Each pass, in order:
 2. carries out an operator's request to drain the inbox's dead-letter queue, if there is one, taking
    those messages in the same way;
 3. does the pass's work on the database (`process`, the one list of steps the tests run too):
+   - the operators' releases and undos of deletes (`worker.decisions`), first, so an undo asked for
+     before a purge time always runs before that purge on this worker;
    - every due command, then every due action (D51: commands first);
    - answers the verifies parked too long, purges the withdrawn entries whose purge time has passed,
      and logs what has waited too long (`worker.deletes`);
@@ -20,7 +22,8 @@ seconds more.
 
 A pass that fails, on a database outage say, or a receive SQS refuses, is logged, and the loop waits
 before the next, longer each time up to `MAX_PAUSE_SECONDS`, rather than crash or spin. A single
-action or command that fails is its step's to retry or answer; it never fails the pass.
+action, command or operator decision that fails is its step's to retry or answer; it never fails the
+pass.
 """
 
 import logging
@@ -29,7 +32,7 @@ import threading
 from django.db import close_old_connections
 
 from identity_vault import logs
-from identity_vault.worker import actions, commands, deletes, drain, sending, shipping
+from identity_vault.worker import actions, commands, decisions, deletes, drain, sending, shipping
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import LONG_POLL_SECONDS, InboxQueue, receive
 
@@ -84,6 +87,7 @@ def process(ctx: Context, stopping: threading.Event | None = None) -> None:
     def stopped() -> bool:
         return stopping is not None and stopping.is_set()
 
+    decisions.run_requested(ctx, stopping)
     for process_next in (commands.process_next, actions.process_next):
         while not stopped() and process_next(ctx):
             pass

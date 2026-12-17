@@ -1,6 +1,6 @@
 """Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once and purged 72 hours
-later; the delete rate limit, per submitter; and an entry that stays withdrawn while any of its
-deletes stands."""
+later; the delete rate limit, per submitter; an operator's release of a held delete; and an entry
+that stays withdrawn while any of its deletes stands."""
 
 import json
 import threading
@@ -8,6 +8,8 @@ import uuid
 from datetime import timedelta
 
 import pytest
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import connection
 from identity_protocols import resources
 from identity_protocols_vectors import matching
@@ -15,17 +17,20 @@ from moto import mock_aws
 
 from identity_vault.config import Limits
 from identity_vault.core.models import (
+    DecisionKind,
+    DecisionRun,
     DeleteReason,
     Deletion,
     Entry,
     InboxAction,
     LogEvent,
+    OperatorDecision,
     RegisteredModel,
 )
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.matching.stub import StubPalmMatcher
 from identity_vault.vault_log import object_key
-from identity_vault.worker import actions, deletes, intake, shipping
+from identity_vault.worker import actions, decisions, deletes, intake, shipping
 from identity_vault.worker.context import Context
 from tests.builders import (
     MESSAGE_ID,
@@ -111,6 +116,20 @@ def another_case() -> dict:
 
     header = envelope.parse_header(delivered(VECTOR, DELETE)["envelope"]).header
     return {"context": {**header["context"], "case_id": "another-case"}}
+
+
+def operator(command_name: str, delete_id: str, reason: str) -> OperatorDecision:
+    with mock_aws():
+        call_command(command_name, delete_id, reason=reason)
+    return OperatorDecision.objects.order_by("pk").last()
+
+
+def release(delete_id: str) -> OperatorDecision:
+    return operator("vault_release_held", delete_id, "reviewed")
+
+
+def outcome(decision: OperatorDecision) -> str:
+    return DecisionRun.objects.get(decision=decision).outcome
 
 
 # Device deletes
@@ -413,3 +432,92 @@ def test_a_delete_held_over_7_days_is_reported(vector, provider, held, captured_
     assert not [r for r in captured_logs.records if r["event"] == "delete.held_overdue"]
     deletes.report_overdue(at("2027-01-22T09:21:00.000Z"))
     assert [r["count"] for r in captured_logs.records if r["event"] == "delete.held_overdue"] == [1]
+
+
+# Releasing a held delete, an operator's decision (04 V1d; D36)
+
+
+def test_a_release_answers_the_held_delete_as_of_when_it_took_effect(vector, provider, held):
+    action_id, second = held
+    decision = release(action_id)
+    (answer,) = tick(vector, provider, "2027-01-15T11:00:00.000Z")
+    assert results([answer]) == [("delete", "ok", None)]
+    assert answer["result"]["processed_at"] == "2027-01-15T09:20:00.000Z"
+    assert Entry.objects.get(vault_key=second).purge_after == at("2027-01-18T09:20:00.000Z")
+    assert Deletion.objects.get(action_id=action_id).released_at == at("2027-01-15T11:00:00.000Z")
+    run = DecisionRun.objects.get(decision=decision)
+    assert (run.outcome, run.finished_at) == ("released", at("2027-01-15T11:00:00.000Z"))
+    release_event = LogEvent.objects.get(kind=LogEvent.Kind.RELEASE)
+    assert (release_event.actor_kind, release_event.actor_ref) == ("operator", "local")
+    assert (release_event.decision_id, release_event.vault_key) == (decision.decision_id, second)
+    request = LogEvent.objects.get(kind=LogEvent.Kind.DECISION)
+    assert (request.decision_id, request.action_id, request.reason) == (decision.decision_id, action_id, "reviewed")
+
+
+def test_a_release_after_72_hours_is_purged_at_once(vector, provider, held):
+    action_id, second = held
+    release(action_id)
+    tick(vector, provider, "2027-01-20T09:00:00.000Z")
+    entry = Entry.objects.get(vault_key=second)
+    assert (entry.purge_after, entry.ciphertext) == (at("2027-01-20T09:00:00.000Z"), None)
+
+
+def test_a_release_of_a_delete_that_isnt_held_does_nothing(vector, provider, held):
+    decision = release(Deletion.objects.get(vault_key=first_key()).action_id)
+    assert tick(vector, provider, "2027-01-15T11:00:00.000Z") == []
+    assert outcome(decision) == "not_held"
+
+
+def test_a_release_of_a_held_pre_tombstone_answers_it(vector, provider):
+    send(vector, provider, delete_of(first_key()), "2027-01-15T09:10:00.000Z", limits=limits(1))
+    no_entry = f"uk-1-{ENROLLER}-{uuid.uuid4()}"
+    message = delete_of(no_entry)
+    send(vector, provider, message, "2027-01-15T09:20:00.000Z", limits=limits(1))
+    decision = release(message["action_id"])
+    (answer,) = tick(vector, provider, "2027-01-15T11:00:00.000Z")
+    assert (outcome(decision), answer["result"]["status"]) == ("released", "ok")
+    assert Entry.objects.get(vault_key=no_entry).status == "pre_tombstone"
+
+
+def test_a_decision_is_carried_out_once(vector, provider, held):
+    release(held[0])
+    assert len(tick(vector, provider, "2027-01-15T11:00:00.000Z")) == 1
+    assert tick(vector, provider, "2027-01-15T11:01:00.000Z") == []
+
+
+def test_a_failing_decision_doesnt_stop_the_pass(vector, provider, held, monkeypatch, captured_logs):
+    """It is rolled back and logged, the pass goes on, and it is carried out on a later pass."""
+    action_id, _ = held
+    decision = release(action_id)
+    real = decisions._HANDLERS[DecisionKind.RELEASE_HELD_DELETE]
+    monkeypatch.setitem(decisions._HANDLERS, DecisionKind.RELEASE_HELD_DELETE, lambda *args: 1 / 0)
+    answered = send(vector, provider, delete_of(first_key(), ENROLLER), "2027-01-15T11:00:00.000Z")
+    assert results(answered) == [("delete", "ok", None)]  # the inbox's work went on
+    assert not DecisionRun.objects.filter(decision=decision).exists()
+    assert Deletion.objects.get(action_id=action_id).released_at is None
+    failed = [r for r in captured_logs.records if r["event"] == "decision.failed"]
+    assert [r["decision_id"] for r in failed] == [str(decision.decision_id)]
+    monkeypatch.setitem(decisions._HANDLERS, DecisionKind.RELEASE_HELD_DELETE, real)
+    assert len(tick(vector, provider, "2027-01-15T11:01:00.000Z")) == 1
+    assert outcome(decision) == "released"
+
+
+@pytest.mark.parametrize(
+    ("delete_id", "reason"),
+    [
+        ("uk-1-x", "reviewed"),
+        (str(uuid.uuid4()), "reviewed"),  # only a device delete is ever held
+        (f"uk-1-{DELETER}-{uuid.uuid4()}", "Because"),
+        (f"uk-1-{DELETER}-{uuid.uuid4()}", "mistaken_delete"),  # an undo's reason
+    ],
+)
+def test_a_release_request_needs_an_action_id_and_a_listed_reason(delete_id, reason):
+    with mock_aws(), pytest.raises(CommandError):
+        call_command("vault_release_held", delete_id, reason=reason)
+    assert not OperatorDecision.objects.exists()
+
+
+def test_a_released_delete_is_no_longer_reported(vector, provider, held):
+    release(held[0])
+    tick(vector, provider, "2027-01-22T09:30:00.000Z")
+    assert deletes.held_too_long(at("2027-02-22T09:30:00.000Z")) == 0

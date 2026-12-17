@@ -73,6 +73,10 @@ def test_a_workers_passes_run_under_its_grants(aws_world, settings, tmp_path, mo
     provider = LocalKeyProvider(tmp_path / "keys")
     seed_vault(vector, provider)
     OperatorDecision.objects.create(kind="drain_inbox_dlq", requested_by="ops-person")
+    delete = vector["steps"][1]["deliver"]
+    OperatorDecision.objects.create(
+        kind="release_held_delete", requested_by="ops-person", delete_action_id=delete["action_id"], reason="reviewed"
+    )
     inbox = sqs.get_queue_url(QueueName=settings.VAULT.inbox_queue)["QueueUrl"]
     for step in vector["steps"]:
         sqs.send_message(QueueUrl=inbox, MessageBody=body(step["deliver"]))
@@ -87,7 +91,7 @@ def test_a_workers_passes_run_under_its_grants(aws_world, settings, tmp_path, mo
         now += timedelta(hours=73)
         assert worker().run_once()
     assert Entry.objects.get().purged_at is not None
-    assert DecisionRun.objects.count() == 1
+    assert DecisionRun.objects.count() == 2
     assert not LogEvent.objects.filter(shipped_at__isnull=True).exists()
 
 
@@ -146,6 +150,19 @@ def test_the_operators_drain_request_runs_under_its_grants(aws_world):
     assert decision.kind == "drain_inbox_dlq"
     event = LogEvent.objects.get()
     assert (event.kind, event.decision_id) == (LogEvent.Kind.DRAIN, decision.decision_id)
+
+
+def test_the_operators_release_request_runs_under_its_grants(aws_world):
+    action_id = "uk-1-k3f9q2abcd-0f8fad5b-d9cb-469f-a165-70867728950e"
+    with as_login(grants.OPERATOR, OPERATOR_ROLE):
+        call_command("vault_release_held", action_id, reason="reviewed")
+    decision = OperatorDecision.objects.get()
+    assert (decision.kind, decision.delete_action_id, decision.reason) == (
+        "release_held_delete",
+        action_id,
+        "reviewed",
+    )
+    assert LogEvent.objects.get(kind=LogEvent.Kind.DECISION).decision_id == decision.decision_id
 
 
 def test_the_operator_reads_and_changes_nothing_else(vault_with_a_log_event):

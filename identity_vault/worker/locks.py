@@ -17,7 +17,11 @@ yet: a vault key with no entry, the count of vaults created today, or a submitte
 Lock order, wherever more than one is taken:
 - processing an inbox row: the row, then the vault key's lock, then the submitter's delete lock (a
   device delete only), then the key's parked rows, each as it is reached;
-- expiry and the purge: the vault key's lock, then the row.
+- expiry and the purge: the vault key's lock, then the row;
+- carrying out an operator decision: its `DecisionRun` claim, then the vault key's lock, then the
+  delete's row, its entry, and its held inbox row. That reverses the inbox's row-then-key order, and
+  is safe only because a held row is never processed as an inbox row: claiming takes `received` rows
+  only.
 Nothing takes a vault key's lock while holding a submitter's delete lock.
 
 Two vault keys can share a lock only by a hash collision, which costs a little waiting, nothing else.
