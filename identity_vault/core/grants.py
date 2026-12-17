@@ -5,10 +5,10 @@ every login but the owner, which could disable them (04 I1a). The two others:
 
 - **The worker's login** reads and writes the tables it works on, and no more. On the vault log it
   may only add rows and mark them copied (`shipped_at`). It only reads operator decisions, so it can't
-  forge one, and records carrying each out in `core_decisionrun`. It deletes only the outgoing
-  messages the outbox has taken.
-- **The operator's login** only records decisions and their vault-log entries
-  (`vault_request_drain`, `vault_release_held`). It may read back only the columns its own inserts
+  forge one, and records carrying each out in `core_decisionrun`. It deletes only two kinds of row:
+  outgoing messages the outbox has taken, and an undone pre-tombstone's entry.
+- **The operator's login** only records decisions and their vault-log entries (`vault_request_drain`,
+  `vault_release_held`, `vault_undo_delete`). It may read back only the columns its own inserts
   return, since Django sends `INSERT … RETURNING` for the primary key and every column with a
   database default, and PostgreSQL refuses `RETURNING` without `SELECT` on them. It reads nothing
   else.
@@ -24,7 +24,7 @@ WORKER = {
     "django_migrations": ("SELECT",),  # `vault_selfcheck`'s migration check
     "core_vault": ("SELECT", "INSERT", "UPDATE"),
     "core_keyrecord": ("SELECT", "INSERT", "UPDATE"),
-    "core_entry": ("SELECT", "INSERT", "UPDATE"),
+    "core_entry": ("SELECT", "INSERT", "UPDATE", "DELETE"),  # DELETE: an undone pre-tombstone is removed
     "core_application": ("SELECT", "INSERT", "UPDATE"),
     "core_registeredmodel": ("SELECT",),
     "core_inboxaction": ("SELECT", "INSERT", "UPDATE"),

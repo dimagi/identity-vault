@@ -1,6 +1,6 @@
-"""Deletes: taking effect, holding, releasing and purging (04 V1d; 05 §5, §7.3; D33, D36, D47, D53).
-Every change to a delete's state is made here, under the vault key's lock (`locks.lock_vault_key`),
-which the caller holds.
+"""Deletes: taking effect, holding, releasing, undoing and purging (04 V1d; 05 §5, §7.3; D33, D36, D47,
+D53). Every change to a delete's state is made here, under the vault key's lock
+(`locks.lock_vault_key`), which the caller holds.
 
 **A delete takes effect** when the worker processes it, whoever sent it, and is recorded as a
 `Deletion` and in the vault log, naming who sent it: a device delete its submitter's `uaid`, an
@@ -10,15 +10,15 @@ first (`CASE_MISMATCH`); an admin delete names no case (D47).
   is purged.
 - A vault key with **no entry** is pre-tombstoned, so a later enrolment is discarded (D33).
 - A key **already withdrawn or pre-tombstoned** stays so, and the delete is recorded too. An entry
-  stays withdrawn while any of its deletes stands.
+  stays withdrawn while any of its deletes stands, so undoing one never reverses another.
 - Every verify parked on the key is answered `ENTRY_WITHDRAWN`, unscored.
 
 **The delete rate limit (D36, D53)** holds a device delete that would be its submitter's
 `deletes_per_submitter_hour + 1`th in a rolling hour (the 11th by default), or, if its submitter
 didn't enrol the entry, their `non_enroller_deletes_per_submitter_day + 1`th such delete in 24 hours
-(the 4th). Every device delete recorded counts, held and released ones included. Admin deletes never
-count and are never held (D47); a pre-tombstone's enroller isn't known, so it never counts as a non-
-enroller's. The count and the delete are made under the submitter's lock
+(the 4th). Every device delete recorded counts, held, released and undone ones included. Admin
+deletes never count and are never held (D47); a pre-tombstone's enroller isn't known, so it never
+counts as a non-enroller's. The count and the delete are made under the submitter's lock
 (`locks.lock_submitter_deletes`), so two deletes racing on two workers can't both slip under it.
 
 **A held delete** has taken effect, its entry out of matching, but waits for an operator: its action
@@ -29,6 +29,12 @@ has no answer yet (`InboxState.HELD`), and it gives its entry no purge time. An 
 nonce and ciphertext together, so its templates can't be recovered (05 §5). An entry's purge time is
 72 hours (`UNDO_WINDOW`) after the earliest of its standing deletes that isn't held, or the release
 time if that is later: `purge_time`. An entry whose only standing deletes are held has none.
+
+**An undo** (`undo`) reverses one delete within its own window: until its purge time, or, if held,
+any time before its release (`undo_deadline`). A held delete is first answered `ok`. The entry
+matches again only when none of its deletes is left standing, and `entry_reinstated` then tells
+PersonalID; a pre-tombstone is removed then, unless it has already discarded an enrolment, which
+can't be brought back.
 
 **Alarms** (`report_overdue`), each pass: `purge.overdue`, entries still holding key material an
 hour past their purge time, and `delete.held_overdue`, deletes held over 7 days. Neither acts by
@@ -43,7 +49,7 @@ from datetime import datetime, timedelta
 
 from django.db import transaction
 
-from identity_vault import logs
+from identity_vault import logs, outbox
 from identity_vault.config import Limits
 from identity_vault.core.models import (
     ActionType,
@@ -58,7 +64,7 @@ from identity_vault.core.models import (
     OperatorDecision,
     Vault,
 )
-from identity_vault.worker import answers, locks, results
+from identity_vault.worker import answers, locks, results, sending
 
 UNDO_WINDOW = timedelta(hours=72)
 PURGE_BATCH = 100  # entries per pass
@@ -202,6 +208,12 @@ def purge_time(deletion: Deletion) -> datetime | None:
     return max(window_ends, deletion.released_at) if deletion.released_at else window_ends
 
 
+def undo_deadline(deletion: Deletion) -> datetime | None:
+    """When a delete can no longer be undone: its purge time. None while it is held, since a held
+    delete can be undone at any age before its release."""
+    return purge_time(deletion)
+
+
 def _settle(entry: Entry) -> None:
     """Give a withdrawn entry its purge time from its standing deletes."""
     if entry.status != Entry.Status.WITHDRAWN or entry.purged_at is not None:
@@ -250,6 +262,42 @@ def _log_decision(kind: str, deletion: Deletion, decision: OperatorDecision) -> 
         reason=decision.reason,
         decision_id=decision.decision_id,
     )
+
+
+def undo(deletion: Deletion, now: datetime, decision: OperatorDecision) -> str:
+    """Undo one delete within its window, reinstating the entry once none of its deletes stands."""
+    if deletion.undone_at is not None:
+        return Outcome.NOT_DELETED
+    entry = _entry(deletion)
+    if entry.purged_at is not None:
+        return Outcome.PURGED
+    deadline = undo_deadline(deletion)
+    if deadline is not None and now >= deadline:
+        return Outcome.WINDOW_CLOSED
+    if entry.discarded_enrolment_at is not None:
+        return Outcome.ENROLMENT_DISCARDED
+    held = deletion.is_held
+    deletion.undone_at = now
+    deletion.save(update_fields=["undone_at"])
+    if held:
+        _answer_held(deletion)
+    _log_decision(LogEvent.Kind.UNDO, deletion, decision)
+    if _standing(entry).exists():
+        _settle(entry)
+        return Outcome.STILL_DELETED
+    _reinstate(entry)
+    sending.queue(outbox.entry_reinstated(deletion.vault.vault_id, deletion.vault_key, deletion.ref, now))
+    return Outcome.UNDONE
+
+
+def _reinstate(entry: Entry) -> None:
+    if entry.status == Entry.Status.WITHDRAWN:
+        entry.status, entry.withdrawn_at, entry.purge_after = Entry.Status.ACTIVE, None, None
+        entry.save(update_fields=["status", "withdrawn_at", "purge_after"])
+    elif entry.status == Entry.Status.PRE_TOMBSTONE:
+        entry.delete()
+    else:
+        raise ValueError("an active entry has no standing delete to undo")
 
 
 def _log_delete(delete: Delete, kind: str) -> None:

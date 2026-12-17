@@ -131,6 +131,22 @@ def command_result(
     )
 
 
+def entry_reinstated(vault_id: str, vault_key: str, undone: str, occurred_at: datetime) -> dict:
+    """07 §6.3's `entry_reinstated`: an operator undid a delete within its window, and the entry
+    matches again (D47, D53). `undone` is
+    the delete's action ID, or its `delete_entry` command's ID."""
+    return check(
+        {
+            "ver": VERSION,
+            "type": "entry_reinstated",
+            "vault_id": vault_id,
+            "vault_key": vault_key,
+            "undone": undone,
+            "occurred_at": timestamp(occurred_at),
+        }
+    )
+
+
 class Outbox:
     """The vault's outbox queue. Its URL is looked up once, by the configured queue name."""
 

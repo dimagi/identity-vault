@@ -1,15 +1,16 @@
 """Operator commands: naming the operator and recording a decision (08 §5.1; R8).
 
-An operator command (`vault_request_drain`, `vault_release_held`) runs as the operator role, with
-the operator's database login, which may only record decisions and their vault-log entries
-(`core.grants`). The worker carries each out on its next pass (`worker.drain`, `worker.decisions`).
+An operator command (`vault_request_drain`, `vault_release_held`, `vault_undo_delete`) runs as the
+operator role, with the operator's database login, which may only record decisions and their
+vault-log entries (`core.grants`). The worker carries each out on its next pass (`worker.drain`,
+`worker.decisions`).
 
 - **Who asked** is the IAM role session name of the role this runs as. Outside local it must be an
   assumed role, as the operator's is; locally it is `local`. The vault log can't be deleted, so it
   must name a role session, never a person's username or email: what an ECS operator task's session
   name is still has to be checked (08 §11).
-- **What** a release acts on is one delete, named by its own ID: a device's `action_id`, as the
-  `delete.held` alert names it.
+- **What** a release or an undo acts on is one delete, named by its own ID: a device's `action_id`
+  (as the `delete.held` alert names it), or a `delete_entry` command's ID.
 - **Why** is a closed list (`DecisionReason`), never free text.
 
 `record_decision` writes the decision and a vault-log entry naming the operator, the delete and the

@@ -1,6 +1,6 @@
 """Deletes (04 V1d; 05 §5, §7.3; D33, D36, D47, D53): an entry withdrawn at once and purged 72 hours
-later; the delete rate limit, per submitter; an operator's release of a held delete; and an entry
-that stays withdrawn while any of its deletes stands."""
+later; the delete rate limit, per submitter; an operator's release and undo; and an entry that stays
+withdrawn while any of its deletes stands."""
 
 import json
 import threading
@@ -36,6 +36,7 @@ from tests.builders import (
     MESSAGE_ID,
     at,
     body,
+    command,
     create_log_bucket,
     delivered,
     resealed,
@@ -126,6 +127,10 @@ def operator(command_name: str, delete_id: str, reason: str) -> OperatorDecision
 
 def release(delete_id: str) -> OperatorDecision:
     return operator("vault_release_held", delete_id, "reviewed")
+
+
+def undo(delete_id: str) -> OperatorDecision:
+    return operator("vault_undo_delete", delete_id, "mistaken_delete")
 
 
 def outcome(decision: OperatorDecision) -> str:
@@ -521,3 +526,188 @@ def test_a_released_delete_is_no_longer_reported(vector, provider, held):
     release(held[0])
     tick(vector, provider, "2027-01-22T09:30:00.000Z")
     assert deletes.held_too_long(at("2027-02-22T09:30:00.000Z")) == 0
+
+
+# Undoing a delete, an operator's decision (04 V1d; D36, D47, D53)
+
+
+def reinstated(messages: list[dict]) -> list[dict]:
+    return [m for m in messages if m["type"] == "entry_reinstated"]
+
+
+def test_an_undo_puts_the_entry_back_and_tells_personalid(vector, provider):
+    run_step(vector, DELETE, provider)
+    delete = delivered(VECTOR, DELETE)
+    decision = undo(delete["action_id"])
+    (message,) = tick(vector, provider, "2027-01-16T09:00:00.000Z")
+    assert message == {
+        "ver": 1,
+        "type": "entry_reinstated",
+        "vault_id": Entry.objects.get().vault.vault_id,
+        "vault_key": first_key(),
+        "undone": delete["action_id"],
+        "occurred_at": "2027-01-16T09:00:00.000Z",
+    }
+    entry = Entry.objects.get()
+    assert (entry.status, entry.withdrawn_at, entry.purge_after) == ("active", None, None)
+    assert Deletion.objects.get().undone_at == at("2027-01-16T09:00:00.000Z")
+    assert outcome(decision) == "undone"
+    event = LogEvent.objects.get(kind=LogEvent.Kind.UNDO)
+    assert (event.decision_id, event.action_id) == (decision.decision_id, delete["action_id"])
+    assert event.reason == "mistaken_delete"
+
+
+def test_after_an_undo_the_entry_matches_again(vector, provider):
+    run_step(vector, DELETE, provider)
+    undo(delivered(VECTOR, DELETE)["action_id"])
+    tick(vector, provider, "2027-01-15T09:02:30.000Z")
+    (answer,) = run_step(vector, VERIFY, provider)
+    assert results([answer]) == [("verify", "ok", None)]
+
+
+def test_undoing_one_delete_leaves_the_entry_withdrawn_while_another_stands(vector, provider):
+    """V1d's review: a member's delete, then the enroller's own. Undoing the first must not reverse
+    the second."""
+    run_step(vector, DELETE, provider)
+    genuine = delete_of(first_key(), ENROLLER)
+    send(vector, provider, genuine, "2027-01-15T12:00:00.000Z")
+    decision = undo(delivered(VECTOR, DELETE)["action_id"])
+    assert tick(vector, provider, "2027-01-16T09:00:00.000Z") == []  # no entry_reinstated
+    assert outcome(decision) == "still_deleted"
+    entry = Entry.objects.get()
+    assert (entry.status, entry.purge_after) == ("withdrawn", at("2027-01-18T12:00:00.000Z"))
+    (answer,) = run_step(vector, VERIFY, provider)
+    assert results([answer]) == [("verify", "rejected", "ENTRY_WITHDRAWN")]
+    # Undoing the other too reinstates it, naming that one.
+    undo(genuine["action_id"])
+    (message,) = tick(vector, provider, "2027-01-16T09:01:00.000Z")
+    assert (message["undone"], Entry.objects.get().status) == (genuine["action_id"], "active")
+
+
+def test_an_undo_at_72_hours_is_too_late(vector, provider):
+    run_step(vector, DELETE, provider)
+    decision = undo(delivered(VECTOR, DELETE)["action_id"])
+    assert tick(vector, provider, "2027-01-18T09:02:00.000Z") == []
+    assert outcome(decision) == "window_closed"
+    assert Entry.objects.get().purged_at is not None
+
+
+def test_an_undo_a_moment_before_72_hours_wins_over_the_purge(vector, provider):
+    """The pass's own step list (`loop.process`) runs decisions before the purge."""
+    run_step(vector, DELETE, provider)
+    undo(delivered(VECTOR, DELETE)["action_id"])
+    assert len(tick(vector, provider, "2027-01-18T09:01:59.999Z")) == 1
+    entry = Entry.objects.get()
+    assert (entry.status, entry.ciphertext is not None) == ("active", True)
+
+
+def test_an_undo_after_the_purge_is_refused(vector, provider):
+    run_step(vector, DELETE, provider)
+    deletes.purge_due(at(vector["steps"][DELETE]["at"]) + timedelta(hours=72))
+    decision = undo(delivered(VECTOR, DELETE)["action_id"])
+    assert tick(vector, provider, "2027-01-16T09:00:00.000Z") == []
+    assert outcome(decision) == "purged"
+
+
+def test_an_undo_of_an_unknown_delete_does_nothing(vector, provider):
+    decision = undo(f"uk-1-{DELETER}-{uuid.uuid4()}")
+    assert tick(vector, provider, "2027-01-16T09:00:00.000Z") == []
+    assert outcome(decision) == "not_deleted"
+
+
+def test_an_undo_of_a_held_delete_answers_it_then_reinstates_it(vector, provider, held):
+    action_id, second = held
+    undo(action_id)
+    answer, message = tick(vector, provider, "2027-01-25T09:00:00.000Z")  # held 10 days: still undoable
+    assert (answer["type"], answer["result"]["status"], answer["result"]["processed_at"]) == (
+        "action_result",
+        "ok",
+        "2027-01-15T09:20:00.000Z",
+    )
+    assert (message["type"], message["occurred_at"]) == ("entry_reinstated", "2027-01-25T09:00:00.000Z")
+    entry = Entry.objects.get(vault_key=second)
+    assert (entry.status, entry.ciphertext is not None) == ("active", True)
+    deletion = Deletion.objects.get(action_id=action_id)
+    assert (deletion.released_at, deletion.undone_at) == (None, at("2027-01-25T09:00:00.000Z"))
+
+
+@pytest.fixture
+def admin_pre_tombstone(provider):
+    """The `ooo-admin-delete-before-enrol` vector's admin delete, before its enrolment."""
+    vector = scenario("ooo-admin-delete-before-enrol")
+    seed_vault(vector, provider)
+    run_step(vector, 0, provider)
+    return vector
+
+
+def test_an_undo_of_an_admin_delete_names_its_command(provider, admin_pre_tombstone):
+    vector = admin_pre_tombstone
+    undo(vector["steps"][0]["deliver"]["command_id"])
+    (message,) = tick(vector, provider, "2027-01-15T09:01:30.000Z")
+    assert message["undone"] == vector["steps"][0]["deliver"]["command_id"]
+
+
+def test_an_undone_pre_tombstone_lets_the_enrolment_in(provider, admin_pre_tombstone):
+    vector = admin_pre_tombstone
+    undo(vector["steps"][0]["deliver"]["command_id"])
+    tick(vector, provider, "2027-01-15T09:01:30.000Z")
+    assert not Entry.objects.exists()
+    (answer,) = run_step(vector, 1, provider)
+    assert results([answer]) == [("enroll", "ok", None)]
+    assert Entry.objects.get().status == "active"
+
+
+def test_a_pre_tombstones_undo_window_is_72_hours(provider, admin_pre_tombstone):
+    vector = admin_pre_tombstone
+    decision = undo(vector["steps"][0]["deliver"]["command_id"])
+    assert tick(vector, provider, "2027-01-18T09:01:00.000Z") == []
+    assert outcome(decision) == "window_closed"
+
+
+def test_a_pre_tombstone_that_discarded_an_enrolment_cant_be_undone(provider, admin_pre_tombstone):
+    vector = admin_pre_tombstone
+    run_step(vector, 1, provider)  # the enrolment, discarded as ENTRY_WITHDRAWN
+    decision = undo(vector["steps"][0]["deliver"]["command_id"])
+    assert tick(vector, provider, "2027-01-15T09:03:00.000Z") == []
+    assert outcome(decision) == "enrolment_discarded"
+    assert Entry.objects.get().status == "pre_tombstone"
+
+
+def test_a_pre_tombstone_that_discarded_another_cases_enrolment_cant_be_undone(provider):
+    vector = scenario("ooo-delete-before-enrol-other-case")
+    seed_vault(vector, provider)
+    for step in range(len(vector["steps"])):
+        run_step(vector, step, provider)  # the enrolment, discarded as CASE_MISMATCH
+    deletion = Deletion.objects.get()
+    decision = undo(deletion.ref)
+    assert tick(vector, provider, vector["steps"][-1]["at"]) == []
+    assert outcome(decision) == "enrolment_discarded"
+
+
+def test_an_admin_delete_command_is_undone_by_its_id(vector, provider):
+    entry = Entry.objects.get()
+    names = {"vault_id": entry.vault.vault_id, "application_id": entry.vault.applications.get().application_id}
+    message = command("delete_entry", {**names, "vault_key": entry.vault_key, "reason": "other"})
+    send(vector, provider, message, "2027-01-15T09:10:00.000Z")
+    undo(message["command_id"])
+    (reinstate,) = tick(vector, provider, "2027-01-15T09:20:00.000Z")
+    assert reinstate["undone"] == message["command_id"]
+
+
+def test_undone_deletes_still_count_toward_the_limit(vector, provider):
+    second = enrol_another(vector, provider)
+    first = delete_of(first_key())
+    send(vector, provider, first, "2027-01-15T09:10:00.000Z", limits=limits(1))
+    undo(first["action_id"])
+    tick(vector, provider, "2027-01-15T09:11:00.000Z")
+    assert send(vector, provider, delete_of(second), "2027-01-15T09:12:00.000Z", limits=limits(1)) == []
+
+
+@pytest.mark.parametrize(
+    ("delete_id", "reason"),
+    [("not-an-id", "mistaken_delete"), (f"uk-1-{DELETER}-{uuid.uuid4()}", "reviewed")],  # a release's reason
+)
+def test_an_undo_request_needs_a_delete_id_and_a_listed_reason(delete_id, reason):
+    with mock_aws(), pytest.raises(CommandError):
+        call_command("vault_undo_delete", delete_id, reason=reason)
+    assert not OperatorDecision.objects.exists()

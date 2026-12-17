@@ -16,11 +16,11 @@ from identity_vault.core.management.commands import vault_selfcheck
 from identity_vault.core.models import DecisionRun, Entry, LogEvent, OperatorDecision
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.outbox import Outbox
-from identity_vault.worker import drain
+from identity_vault.worker import decisions, drain
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import InboxQueue
 from identity_vault.worker.loop import Worker
-from tests.builders import at, body, create_log_bucket, scenario, seed_vault
+from tests.builders import at, body, create_log_bucket, run_step, scenario, seed_vault
 
 pytestmark = pytest.mark.django_db
 
@@ -95,6 +95,24 @@ def test_a_workers_passes_run_under_its_grants(aws_world, settings, tmp_path, mo
     assert not LogEvent.objects.filter(shipped_at__isnull=True).exists()
 
 
+def test_the_worker_undoes_a_pre_tombstone_under_its_grants(tmp_path):
+    """An undone pre-tombstone's row is removed, the one delete the worker makes on entries."""
+    vector = scenario("ooo-admin-delete-before-enrol")
+    provider = LocalKeyProvider(tmp_path / "keys")
+    seed_vault(vector, provider)
+    run_step(vector, 0, provider)
+    OperatorDecision.objects.create(
+        kind="undo_delete",
+        requested_by="ops-person",
+        delete_command_id=vector["steps"][0]["deliver"]["command_id"],
+        reason="mistaken_delete",
+    )
+    with as_login(grants.WORKER, WORKER_ROLE):
+        decisions.run_requested(Context(provider=provider, clock=lambda: at("2027-01-15T09:01:30.000Z")))
+    assert DecisionRun.objects.get().outcome == "undone"
+    assert not Entry.objects.exists()
+
+
 def test_the_worker_cant_write_decisions_or_change_the_log(vault_with_a_log_event):
     decision = OperatorDecision.objects.create(kind="drain_inbox_dlq", requested_by="ops-person")
     with as_login(grants.WORKER, WORKER_ROLE):
@@ -163,6 +181,14 @@ def test_the_operators_release_request_runs_under_its_grants(aws_world):
         "reviewed",
     )
     assert LogEvent.objects.get(kind=LogEvent.Kind.DECISION).decision_id == decision.decision_id
+
+
+def test_the_operators_undo_request_runs_under_its_grants(aws_world):
+    command_id = "6f1c1a5e-2c1f-4c6b-9a0e-3f0b8c6d7e21"
+    with as_login(grants.OPERATOR, OPERATOR_ROLE):
+        call_command("vault_undo_delete", command_id, reason="other")
+    decision = OperatorDecision.objects.get()
+    assert (decision.kind, str(decision.delete_command_id), decision.reason) == ("undo_delete", command_id, "other")
 
 
 def test_the_operator_reads_and_changes_nothing_else(vault_with_a_log_event):
