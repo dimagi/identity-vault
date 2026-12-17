@@ -5,9 +5,10 @@ Each pass, in order:
 1. takes a batch off the inbox into the database, long-polling for up to `LONG_POLL_SECONDS`;
 2. carries out an operator's request to drain the inbox's dead-letter queue, if there is one, taking
    those messages in the same way;
-3. processes every due command, then every due action (D51: commands first);
-4. answers the verifies parked too long;
-5. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`).
+3. does the pass's work on the database (`process`, the one list of steps the tests run too):
+   - every due command, then every due action (D51: commands first);
+   - answers the verifies parked too long;
+4. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`).
 
 All the state is in the database, so a pass can stop anywhere: a stopped worker loses nothing, and
 another, or the next, carries on. `stop()` is checked between units of work, so a transaction in
@@ -15,7 +16,7 @@ flight finishes first; the inbox's long poll, a drain batch or a send may run a 
 
 A pass that fails, on a database outage say, or a receive SQS refuses, is logged, and the loop waits
 before the next, longer each time up to `MAX_PAUSE_SECONDS`, rather than crash or spin. A single
-action or command that fails is the processing's to retry or answer; it never fails the pass.
+action or command that fails is its step's to retry or answer; it never fails the pass.
 """
 
 import logging
@@ -50,11 +51,7 @@ class Worker:
         False if the inbox couldn't be read."""
         received = receive(self.inbox, wait_seconds=wait_seconds)
         drain.run_requested(self.ctx, self.dlq, self._stopping)
-        for process_next in (commands.process_next, actions.process_next):
-            while not self._stopping.is_set() and process_next(self.ctx):
-                pass
-        if not self._stopping.is_set():
-            actions.expire_parked(self.ctx)
+        process(self.ctx, self._stopping)
         sending.flush(self.ctx.outbox, stopping=self._stopping)
         return not received.failed
 
@@ -74,3 +71,16 @@ class Worker:
                 self._stopping.wait(pause)
                 pause = min(pause * 2, MAX_PAUSE_SECONDS)
         log.info("worker.stopped")
+
+
+def process(ctx: Context, stopping: threading.Event | None = None) -> None:
+    """The pass's work on the database, in order. `stopping` ends it between units of work."""
+
+    def stopped() -> bool:
+        return stopping is not None and stopping.is_set()
+
+    for process_next in (commands.process_next, actions.process_next):
+        while not stopped() and process_next(ctx):
+            pass
+    if not stopped():
+        actions.expire_parked(ctx)
