@@ -10,6 +10,7 @@ import logging
 import secrets
 import sys
 import threading
+import uuid
 import warnings
 
 import pytest
@@ -90,6 +91,27 @@ def test_a_hex_encoded_key_cannot_pass_as_an_id(captured_logs):
     [record] = captured_logs.records
     assert record["dropped"] == ["value:vault_key", "value:action_id"]
     captured_logs.assert_clean(HEX_KEY, HEX_KEY[:47])
+
+
+def test_checked_keeps_only_values_that_pass(captured_logs):
+    """IDs from a message may fail their checks; `checked` leaves those out instead of dropping them."""
+    fields = logs.checked(action_id="uk-1-" + HEX_KEY[:47], vault_key=ACTION_ID, message_id=str(uuid.uuid4()))
+    assert set(fields) == {"vault_key", "message_id"}
+    worker.info("action.processed", extra=fields)
+    assert "dropped" not in captured_logs.records[0]
+    captured_logs.assert_clean(HEX_KEY[:47])
+
+
+def test_checked_refuses_a_field_that_isnt_allow_listed():
+    with pytest.raises(ValueError):
+        logs.checked(vector=VECTOR_VALUES)
+
+
+@pytest.mark.allow_log_violations
+def test_a_message_id_must_be_a_uuid(captured_logs):
+    worker.info("action.processed", extra={"message_id": SECRET, "decision_id": HEX_KEY})
+    assert captured_logs.records[0]["dropped"] == ["value:message_id", "value:decision_id"]
+    captured_logs.assert_clean(SECRET, HEX_KEY)
 
 
 @pytest.mark.allow_log_violations
