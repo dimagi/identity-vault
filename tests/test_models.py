@@ -8,7 +8,18 @@ import pytest
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
-from identity_vault.core.models import AppendOnlyViolation, Entry, KeyRecord, LogEvent, Vault
+from identity_vault.core.models import (
+    AppendOnlyViolation,
+    Application,
+    Entry,
+    FlagNotice,
+    InboxAction,
+    InboxCommand,
+    KeyRecord,
+    LogEvent,
+    RegisteredModel,
+    Vault,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -49,7 +60,13 @@ def active_entry(vault, **overrides) -> Entry:
 
 
 def pre_tombstone(vault, **overrides) -> Entry:
-    return Entry(**{"vault": vault, "vault_key": VAULT_KEY, "status": Entry.Status.PRE_TOMBSTONE, **overrides})
+    fields = {
+        "vault": vault,
+        "vault_key": VAULT_KEY,
+        "status": Entry.Status.PRE_TOMBSTONE,
+        "deleted_at": timezone.now(),
+    }
+    return Entry(**{**fields, **overrides})
 
 
 def withdrawn(vault, **overrides) -> Entry:
@@ -167,6 +184,20 @@ def test_a_pre_tombstone_with_keys_is_refused(vault):
 
 def test_a_pre_tombstone_may_have_no_case(vault):
     pre_tombstone(vault).save()
+
+
+def test_a_pre_tombstone_needs_its_delete_time(vault):
+    assert_refused(pre_tombstone(vault, deleted_at=None), "entry_pre_tombstone_shape")
+
+
+@pytest.mark.parametrize("extra", [{"deleted_at": timezone.now()}, {"delete_action_id": ENROL_ID}])
+def test_an_active_entry_has_no_delete(vault, extra):
+    assert_refused(active_entry(vault, **extra), "entry_active_shape")
+
+
+@pytest.mark.parametrize(("field", "value"), [("case_id", "case 1"), ("delete_action_id", "uk-1-x")])
+def test_a_pre_tombstones_fields_must_have_their_formats(vault, field, value):
+    assert_refused(pre_tombstone(vault, **{field: value}), "entry_formats")
 
 
 def test_a_purged_entry_has_no_keys(vault):
@@ -289,3 +320,177 @@ def test_a_worker_login_that_does_not_own_the_table_cannot_get_around_the_trigge
             cursor.execute("RESET search_path")
             cursor.execute("RESET ROLE")
     assert LogEvent.objects.get(pk=log_event.pk).kind == LogEvent.Kind.PRE_TOMBSTONE
+
+
+def test_an_action_log_event_needs_only_its_envelope_digest(vault):
+    """An ID that hasn't passed the ID loop stays out of the log; the digest always names the action."""
+    LogEvent.objects.create(
+        vault=vault, kind=LogEvent.Kind.ACTION, actor_kind="uaid", actor_ref=UAID, envelope_sha256="e" * 64
+    )
+    event = LogEvent(vault=vault, kind=LogEvent.Kind.ACTION, actor_kind="uaid", actor_ref=UAID, action_id=VAULT_KEY)
+    assert_refused(event, "log_event_kind_shape")
+    event = LogEvent(vault=vault, kind="action", actor_kind="uaid", actor_ref=UAID, envelope_sha256="E" * 64)
+    assert_refused(event, "log_event_formats")
+
+
+def inbox_action(**overrides) -> InboxAction:
+    fields = {
+        "action_id": ENROL_ID,
+        "submitter_uaid": UAID,
+        "received_at": timezone.now(),
+        "envelope_sha256": "e" * 64,
+        "envelope": "a.b.c.d.e",
+    }
+    return InboxAction(**{**fields, **overrides})
+
+
+def final(**overrides) -> dict:
+    fields = {"state": "final", "envelope": None, "status": "ok", "result": {"status": "ok"}}
+    return {**fields, "processed_at": timezone.now(), **overrides}
+
+
+def test_each_inbox_action_shape_saves(vault):
+    inbox_action().save()
+    inbox_action(action_id="ab-12-anything", **final(status="rejected", code="ID_SCHEME_UNKNOWN")).save()
+    parked = {"state": "parked", "waiting_for": "enrolment", "vault": vault, "vault_key": VAULT_KEY}
+    inbox_action(action_id=f"uk-1-{UAID}-1b4e28ba-2fa1-41d2-883f-0016d3cca427", **parked).save()
+
+
+def test_an_action_id_is_kept_once(vault):
+    inbox_action().save()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        inbox_action().save()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"action_id": "not an id"}, "inbox_action_formats"),
+        ({"action_id": "UK-1-x"}, "inbox_action_formats"),
+        ({"envelope_sha256": "E" * 64}, "inbox_action_formats"),
+        ({"case_id": "a case"}, "inbox_action_formats"),
+        ({"state": "lost"}, "inbox_action_choices_known"),
+        ({"envelope": None}, "inbox_action_envelope_until_final"),
+        (final(envelope="a.b.c.d.e"), "inbox_action_envelope_until_final"),
+        ({"waiting_for": "enrolment"}, "inbox_action_parked_shape"),
+        ({"state": "parked", "waiting_for": "enrolment"}, "inbox_action_parked_shape"),
+        ({"status": "ok"}, "inbox_action_final_shape"),
+        (final(result=None), "inbox_action_final_shape"),
+        (final(status="rejected"), "inbox_action_code_iff_rejected"),
+        (final(code="RECORD_INVALID"), "inbox_action_code_iff_rejected"),
+        (final(status="error", code="X"), "inbox_action_code_iff_rejected"),
+    ],
+)
+def test_an_inbox_action_is_refused_out_of_shape(vault, overrides, constraint):
+    assert_refused(inbox_action(**overrides), constraint)
+
+
+def command_final(**overrides) -> dict:
+    return {"state": "final", "status": "ok", "result": {}, "processed_at": timezone.now(), **overrides}
+
+
+def inbox_command(**overrides) -> InboxCommand:
+    fields = {
+        "command_id": uuid.uuid4(),
+        "command": "create_vault",
+        "issued_at": timezone.now(),
+        "issued_by_kind": "personalid_admin",
+        "issued_by_ref": "42",
+        "message": {"type": "command"},
+    }
+    return InboxCommand(**{**fields, **overrides})
+
+
+def test_an_inbox_command_saves_and_is_kept_once():
+    command = inbox_command()
+    command.save()
+    inbox_command(**command_final(), command_id=uuid.uuid4()).save()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        inbox_command(command_id=command.command_id).save()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"issued_by_ref": "jane"}, "inbox_command_formats"),
+        ({"issued_by_ref": "0"}, "inbox_command_formats"),
+        ({"command": "Delete"}, "inbox_command_formats"),
+        ({"state": "parked"}, "inbox_command_choices_known"),
+        ({"issued_by_kind": "operator"}, "inbox_command_choices_known"),
+        (command_final(status="rejected"), "inbox_command_code_iff_rejected"),
+    ],
+)
+def test_an_inbox_command_is_refused_out_of_shape(overrides, constraint):
+    assert_refused(inbox_command(**overrides), constraint)
+
+
+def flag_notice(**overrides) -> FlagNotice:
+    fields = {
+        "flag_id": uuid.uuid4(),
+        "code": "ID_COLLISION",
+        "vault_id": VAULT_ID,
+        "application_id": "app_" + "a" * 26,
+        "submitter_uaid": UAID,
+        "received_at": timezone.now(),
+        "action_type": "enroll",
+        "envelope_sha256": "e" * 64,
+    }
+    return FlagNotice(**{**fields, **overrides})
+
+
+def test_a_flag_notice_saves_once():
+    notice = flag_notice(action_id="ab-1-anything")
+    notice.save()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        flag_notice(flag_id=notice.flag_id).save()
+
+
+@pytest.mark.parametrize("overrides", [{"code": "id_collision"}, {"action_type": "peek"}, {"vault_key": "x y"}])
+def test_a_flag_notice_is_refused_out_of_shape(overrides):
+    assert_refused(flag_notice(**overrides), "flag_notice_formats")
+
+
+def application(vault, **overrides) -> Application:
+    fields = {
+        "application_id": "app_" + "a" * 26,
+        "vault": vault,
+        "id_schemes": ["uk-1"],
+        "schemes_issued_at": timezone.now(),
+        "created_by_command_id": uuid.uuid4(),
+    }
+    return Application(**{**fields, **overrides})
+
+
+def test_an_application_saves_with_its_schemes(vault):
+    application(vault, id_schemes=["uk-1", "zz-12"]).save()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"id_schemes": []}, "application_id_schemes_format"),
+        ({"id_schemes": ["UK-1"]}, "application_id_schemes_format"),
+        ({"id_schemes": ["uk-1,uk-2"]}, "application_id_schemes_format"),
+        ({"application_id": "app_short"}, "application_id_format"),
+    ],
+)
+def test_an_application_is_refused_out_of_shape(vault, overrides, constraint):
+    assert_refused(application(vault, **overrides), constraint)
+
+
+def registered_model(vault, **overrides) -> RegisteredModel:
+    fields = {"vault": vault, "model_sha256": "a" * 64, "default_threshold": 0.8, "embedding_dim": 512}
+    return RegisteredModel(**{**fields, "model_config": "{}", **overrides})
+
+
+def test_a_model_is_registered_once_per_vault(vault):
+    registered_model(vault).save()
+    assert_refused(registered_model(vault), "registered_model_once_per_vault")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"default_threshold": 1.5}, {"default_threshold": float("nan")}, {"embedding_dim": 0}, {"model_sha256": "x"}],
+)
+def test_a_registered_model_is_refused_out_of_range(vault, overrides):
+    assert_refused(registered_model(vault, **overrides), "registered_model_values")

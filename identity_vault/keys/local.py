@@ -86,6 +86,20 @@ class LocalKeyProvider(KeyProvider):
             data = secrets.token_bytes(DATA_KEY_BYTES)
         self._create_once(path, data)
 
+    def import_transport_key(self, kid: str, private_key_der: bytes) -> None:
+        """Use a given RSA-3072 private key (PKCS#8 DER) as the transport key `kid`. Only for tests that
+        run identity-protocols' scenario vectors, whose envelopes are sealed to their TEST-ONLY key; this
+        provider exists only locally. An existing key file is kept."""
+        if parse_kid(kid).kind is not KeyKind.TRANSPORT:
+            raise InvalidKeyInput("not a transport key")
+        private = serialization.load_der_private_key(private_key_der, password=None)
+        if not isinstance(private, rsa.RSAPrivateKey) or private.key_size != RSA_KEY_BITS:
+            raise InvalidKeyInput("not an RSA-3072 key")
+        data = private.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        self._create_once(self._path(kid, KeyKind.TRANSPORT), data)
+
     def transport_public_key(self, kid: str) -> bytes:
         return (
             self._private_key(kid)

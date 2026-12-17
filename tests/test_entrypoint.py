@@ -19,6 +19,7 @@ STAGING = {
     "VAULT_DB_PASSWORD": "not-used",
     "VAULT_DB_SSLROOTCERT": "/nonexistent/ca.pem",
     "VAULT_INBOX_QUEUE": "inbox",
+    "VAULT_INBOX_DLQ_QUEUE": "inbox-dlq",
     "VAULT_OUTBOX_QUEUE": "outbox",
     "VAULT_LOG_BUCKET": "log",
     **KMS_ROLE_SETTINGS,

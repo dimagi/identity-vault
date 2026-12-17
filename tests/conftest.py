@@ -2,6 +2,7 @@ import io
 import json
 import logging
 
+import botocore.httpsession
 import pytest
 from django.db import connections
 from django.db.models.signals import post_migrate
@@ -10,8 +11,8 @@ from identity_vault import logs
 
 OUTPUT_KEYS = {"ts", "level", "logger", "event", "dropped", "exc_class", "exc_frames", "exc_chain"} | set(logs.FIELDS)
 
-# Event names the log tests use, as the action worker (V1c) will register them.
-logs.register_events("action.processed", "action.failed", "action.rejected")
+# The log tests use the action worker's event names, which importing it registers.
+import identity_vault.worker.actions  # noqa: E402, F401
 
 
 def _is_vault_logger(name: str) -> bool:
@@ -71,6 +72,29 @@ class CapturedLogs:
             assert set(record) <= OUTPUT_KEYS, set(record) - OUTPUT_KEYS
         for secret in secrets:
             assert secret not in self.text
+
+
+class RealAwsRequest(AssertionError):
+    pass
+
+
+@pytest.fixture(autouse=True)
+def no_real_aws(monkeypatch):
+    """No test reaches AWS. Credentials are moto's placeholders, never a developer's own, and a request
+    that moto doesn't answer is refused before it leaves the machine: moto answers through botocore's
+    `before-send` event, so only a request it doesn't intercept reaches the HTTP session."""
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/dev/null")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    def refuse(self, request):
+        raise RealAwsRequest("a test tried to reach AWS")
+
+    monkeypatch.setattr(botocore.httpsession.URLLib3Session, "send", refuse)
 
 
 @pytest.fixture

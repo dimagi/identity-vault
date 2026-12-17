@@ -15,7 +15,8 @@ management-command output and crashes. The formatter emits one JSON line per rec
 
 Anything else is dropped, and the names of what was dropped are kept in `dropped` (names, never
 values: a field's name is written by a developer, its value may come from a payload). The tests fail
-whenever vault code causes a `dropped` entry (`tests/conftest.py`).
+whenever vault code causes a `dropped` entry (`tests/conftest.py`). So an ID that comes from a message,
+and so may not pass its check, is logged through `checked`, which keeps only the values that pass.
 """
 
 import io
@@ -59,6 +60,9 @@ FIELDS: dict[str, Callable[[object], bool]] = {
     "command_id": _pattern(ids.UUID),
     "flag_id": _pattern(ids.UUID),
     "event_id": _pattern(ids.UUID),
+    # An SQS message's ID, and an operator decision's.
+    "message_id": _pattern(ids.UUID),
+    "decision_id": _pattern(ids.UUID),
     "model_sha256": _pattern(ids.SHA256_HEX),
     "envelope_sha256": _pattern(ids.SHA256_HEX),
     "public_key_sha256": _pattern(ids.SHA256_HEX),
@@ -89,6 +93,17 @@ FIELDS: dict[str, Callable[[object], bool]] = {
     "attempt": _number(10**6, integer=True),
     "duration_ms": _number(10**9, integer=False),
 }
+
+
+def checked(**fields: object) -> dict:
+    """The fields whose values pass their checks, for `extra=`. Use it for values that come from a
+    message: one that fails is left out instead of being logged as dropped. A field name that isn't
+    allow-listed is a programming error, so it raises."""
+    unknown = set(fields) - set(FIELDS)
+    if unknown:
+        raise ValueError("field not allow-listed")
+    return {name: value for name, value in fields.items() if FIELDS[name](value)}
+
 
 _EVENT_NAME = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
 EVENTS: set[str] = set()

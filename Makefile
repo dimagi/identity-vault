@@ -1,7 +1,8 @@
-.PHONY: test lint migrations-check check up down
+.PHONY: test lint migrations-check check up worker down
 
-# The tests need Postgres (the vault log's append-only trigger, and later the worker's row locks),
-# so `test` starts the compose database first. AWS is mocked in-process by moto.
+# The tests need Postgres (the vault log's append-only trigger, and the worker's row and advisory
+# locks), so `test` starts the compose database first. AWS is mocked in-process by moto, and tests
+# can't reach real AWS (tests/conftest.py).
 test:
 	docker compose up -d --wait db
 	uv run pytest
@@ -21,5 +22,9 @@ up:
 	docker compose up -d --wait db moto
 	docker compose run --rm --build vault
 
+# After `make up`: runs the action worker in the foreground until stopped (Ctrl-C).
+worker:
+	docker compose --profile worker up --build worker
+
 down:
-	docker compose down
+	docker compose --profile worker down

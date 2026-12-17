@@ -1,8 +1,5 @@
-"""The vault's data model, as V1a started it and V1b extended it. Later units extend it further:
-
-- the action worker's inbox table (V1c);
-- the delete rate limit's hold state (V1d);
-- the registered models (V2).
+"""The vault's data model, as V1a started it and V1b and V1c extended it. Later units extend it
+further: the delete rate limit's hold state (V1d), and writing the registered models (V2).
 
 What is fixed here is the shape every later unit relies on:
 
@@ -12,9 +9,17 @@ What is fixed here is the shape every later unit relies on:
 - an `Entry` is one enrolment, or a pre-tombstone, keyed by the full vault key (D32). Its template set
   is encrypted under its own data key, and its row carries that key wrapped by the at-rest key (05 §5);
 - a `LogEvent` is the vault log (R8): append-only, holding no biometric data. It is written in the
-  same transaction as the change it records, and a later unit (V1c/V1d) ships each row to the
-  object-locked bucket and sets `shipped_at`, so a log write can never be lost while its change
-  commits (08 §8).
+  same transaction as the change it records, and V1d ships each row to the object-locked bucket and
+  sets `shipped_at`, so a log write can never be lost while its change commits (08 §8);
+- the action worker's tables (V1c): the inbox (`InboxAction`, `InboxCommand`), where each message
+  PersonalID sends is kept by its ID and processed once (D47); the flag notices PersonalID forwards
+  (`FlagNotice`); each vault's Applications and their ID schemes (`Application`); and the models a
+  vault scores with (`RegisteredModel`, written by V2's `register_model`);
+- an `OutgoingMessage` is a message for PersonalID, written in the same transaction as the change it
+  reports and deleted once the outbox has taken it, so a result is never lost to a failed send;
+- an `OperatorDecision` is something an operator asked the worker to do, such as drain the inbox's
+  dead-letter queue (08 §5.1, §5.3). Only the operator's database login may write it; the worker only
+  reads it, and records carrying it out in a `DecisionRun` of its own (04 I1a grants).
 
 Invariants are database constraints, not Django validators: formats come from `ids.py`, and choices
 are checked in the database too, so a value the code doesn't know can't slip past the constraints
@@ -25,9 +30,11 @@ key's encryption context would refuse it anyway.
 
 import uuid
 
+from django.contrib.postgres.fields import ArrayField
 from django.db import models
-from django.db.models import F, Q, Value
-from django.db.models.functions import Cast, Concat, Now
+from django.db.models import F, Func, Q, Value
+from django.db.models.functions import Cast, Concat, Length, Now, Replace
+from django.db.models.lookups import Exact, Regex
 from django.utils import timezone
 
 from identity_vault import ids
@@ -218,6 +225,9 @@ class Entry(models.Model):
     withdrawn_at = models.DateTimeField(null=True, blank=True)
     purge_after = models.DateTimeField(null=True, blank=True)
     purged_at = models.DateTimeField(null=True, blank=True)
+    # A pre-tombstone's delete: when it was processed, and its action ID if a device sent it.
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    delete_action_id = models.CharField(max_length=64, null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -226,8 +236,10 @@ class Entry(models.Model):
                 name="entry_formats",
                 condition=_format("vault_key", ids.COMPOSITE_ID, nullable=False)
                 & _format("enrol_action_id", ids.COMPOSITE_ID)
+                & _format("delete_action_id", ids.COMPOSITE_ID)
                 & _format("enrolled_by_uaid", ids.UAID)
-                & _format("model_sha256", ids.SHA256_HEX),
+                & _format("model_sha256", ids.SHA256_HEX)
+                & _format("case_id", ids.CASE_ID),
             ),
             models.CheckConstraint(
                 name="entry_choices_known",
@@ -243,7 +255,10 @@ class Entry(models.Model):
             models.CheckConstraint(
                 name="entry_active_shape",
                 condition=~Q(status=EntryStatus.ACTIVE)
-                | (_none_null("case_id", *_ENROLMENT_FIELDS, *_KEY_MATERIAL) & _all_null(*_WITHDRAWAL_FIELDS)),
+                | (
+                    _none_null("case_id", *_ENROLMENT_FIELDS, *_KEY_MATERIAL)
+                    & _all_null(*_WITHDRAWAL_FIELDS, "deleted_at", "delete_action_id")
+                ),
             ),
             models.CheckConstraint(
                 name="entry_withdrawn_shape",
@@ -253,7 +268,7 @@ class Entry(models.Model):
             models.CheckConstraint(
                 name="entry_pre_tombstone_shape",
                 condition=~Q(status=EntryStatus.PRE_TOMBSTONE)
-                | _all_null(*_ENROLMENT_FIELDS, *_KEY_MATERIAL, *_WITHDRAWAL_FIELDS),
+                | (_all_null(*_ENROLMENT_FIELDS, *_KEY_MATERIAL, *_WITHDRAWAL_FIELDS) & _none_null("deleted_at")),
             ),
             models.CheckConstraint(
                 name="entry_purged_shape",
@@ -294,6 +309,7 @@ class LogKind(models.TextChoices):
     UNDO = "undo"
     PURGE = "purge"
     VAULT_REMOVED = "vault_removed"
+    DRAIN = "drain"
 
 
 class ActorKind(models.TextChoices):
@@ -316,8 +332,10 @@ class LogEvent(models.Model):
     - `actor_ref` holds the actor's identifier for its kind, and never a name, username or phone
       number (08 §7), since this log can't be deleted: a `uaid`, a PersonalID primary key, an
       `IdentityClient` ID, an operator's IAM role session name, or `system`.
-    - `kind` says what happened. For `action`, `action_type` says which action and `action_id` names
-      it; a `command` names its `command_id`, and a `flag` its `flag_id`.
+    - `kind` says what happened. An `action` names its envelope's digest, `envelope_sha256`, and also
+      its `action_type`, `action_id` and `vault_key` once the vault has checked them: an ID that hasn't
+      passed the ID loop could be any text, and this log can't be deleted. A `command` names its
+      `command_id`, and a `flag` its `flag_id`.
 
     Append-only. Django refuses updates and deletes here (`AppendOnlyViolation`). Triggers
     (migration 0002) refuse them in the database for every login but the table's owner. They also
@@ -341,6 +359,7 @@ class LogEvent(models.Model):
     command_id = models.UUIDField(null=True, blank=True)
     flag_id = models.UUIDField(null=True, blank=True)
     vault_key = models.CharField(max_length=64, null=True, blank=True)
+    envelope_sha256 = models.CharField(max_length=64, null=True, blank=True)
     case_id = models.CharField(max_length=64, null=True, blank=True)
     code = models.CharField(max_length=40, null=True, blank=True)
     reason = models.CharField(max_length=32, null=True, blank=True)
@@ -352,7 +371,11 @@ class LogEvent(models.Model):
         constraints = [
             models.CheckConstraint(
                 name="log_event_formats",
-                condition=_format("action_id", ids.COMPOSITE_ID) & _format("vault_key", ids.COMPOSITE_ID),
+                condition=_format("action_id", ids.COMPOSITE_ID)
+                & _format("vault_key", ids.COMPOSITE_ID)
+                & _format("envelope_sha256", ids.SHA256_HEX)
+                & _format("case_id", ids.CASE_ID)
+                & _format("code", ids.CODE),
             ),
             models.CheckConstraint(
                 name="log_event_choices_known",
@@ -362,7 +385,7 @@ class LogEvent(models.Model):
             ),
             models.CheckConstraint(
                 name="log_event_kind_shape",
-                condition=(~Q(kind=LogKind.ACTION) | _none_null("action_id", "action_type"))
+                condition=(~Q(kind=LogKind.ACTION) | _none_null("envelope_sha256"))
                 & (~Q(kind=LogKind.COMMAND) | _none_null("command_id"))
                 & (~Q(kind=LogKind.FLAG) | _none_null("flag_id")),
             ),
@@ -379,3 +402,370 @@ class LogEvent(models.Model):
 
     def __str__(self) -> str:
         return str(self.event_id)
+
+
+_JOINED_SCHEMES = Func(F("id_schemes"), Value(","), function="array_to_string", output_field=models.TextField())
+
+
+class Application(models.Model):
+    """One of a vault's Applications, as PersonalID's `create_vault` and `register_application`
+    commands name it, with the ID schemes its IDs may use (07 §6.2, §6.5). An action whose header names
+    an Application its decrypting vault doesn't have is `APPLICATION_MISMATCH` (04 V1c)."""
+
+    application_id = models.CharField(max_length=30, unique=True)
+    vault = models.ForeignKey(Vault, on_delete=models.PROTECT, related_name="applications")
+    id_schemes = ArrayField(models.CharField(max_length=12))
+    # The issuing command's `issued_at`: a later command's schemes replace an earlier one's, never the
+    # reverse, since the inbox doesn't keep order.
+    schemes_issued_at = models.DateTimeField()
+    created_by_command_id = models.UUIDField()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="application_id_format", condition=_format("application_id", ids.APPLICATION_ID, nullable=False)
+            ),
+            # Joined with commas, the schemes are each a scheme token; and there is one comma fewer than
+            # there are schemes, so no single element can hold a comma-separated list.
+            models.CheckConstraint(
+                name="application_id_schemes_format",
+                condition=Q(Regex(_JOINED_SCHEMES, Value(f"^{ids.SCHEME}(,{ids.SCHEME})*$")))
+                & Q(
+                    Exact(
+                        Func(F("id_schemes"), function="cardinality", output_field=models.IntegerField()),
+                        Length(_JOINED_SCHEMES) - Length(Replace(_JOINED_SCHEMES, Value(","), Value(""))) + 1,
+                    )
+                ),
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.application_id
+
+
+class RegisteredModel(models.Model):
+    """A model a vault scores with, by `model_sha256` (05 §8). V2's `register_model` writes it; V1c reads
+    its embedding size, to check a record, and its default threshold, to decide a verify."""
+
+    vault = models.ForeignKey(Vault, on_delete=models.PROTECT, related_name="models")
+    model_sha256 = models.CharField(max_length=64)
+    default_threshold = models.FloatField()
+    embedding_dim = models.PositiveIntegerField()
+    # The exact `palm_model.json` text, as registered.
+    model_config = models.TextField()
+    registered_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["vault", "model_sha256"], name="registered_model_once_per_vault"),
+            models.CheckConstraint(
+                name="registered_model_values",
+                condition=_format("model_sha256", ids.SHA256_HEX, nullable=False)
+                & Q(default_threshold__gte=-1, default_threshold__lte=1)
+                & Q(embedding_dim__gte=1),
+            ),
+        ]
+
+
+class InboxState(models.TextChoices):
+    RECEIVED = "received"  # waiting to be processed, or to be retried
+    PARKED = "parked"  # a verify waiting for its enrolment or its model (D33)
+    FINAL = "final"  # answered: its result is kept, its envelope gone
+
+
+class WaitingFor(models.TextChoices):
+    ENROLMENT = "enrolment"
+    MODEL = "model"
+
+
+class ResultStatus(models.TextChoices):
+    OK = "ok"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+class IssuerKind(models.TextChoices):
+    PERSONALID_ADMIN = "personalid_admin"
+    IDENTITY_CLIENT = "identity_client"
+
+
+def _retry_fields():
+    """Each inbox row's own retry state: how many times it was taken, and when it may be taken again."""
+    return {
+        "attempts": models.PositiveIntegerField(default=0),
+        "first_attempt_at": models.DateTimeField(null=True, blank=True),
+        "next_attempt_at": models.DateTimeField(default=timezone.now),
+        "last_error_code": models.CharField(max_length=64, null=True, blank=True),
+    }
+
+
+def _final_shape(prefix: str) -> list[models.CheckConstraint]:
+    """A final row has its status, result and time; any other row has none. A rejection has a code,
+    and nothing else does."""
+    return [
+        models.CheckConstraint(
+            name=f"{prefix}_final_shape",
+            condition=(Q(state=InboxState.FINAL) & _none_null("status", "result", "processed_at"))
+            | (~Q(state=InboxState.FINAL) & _all_null("status", "result", "processed_at")),
+        ),
+        models.CheckConstraint(
+            name=f"{prefix}_code_iff_rejected",
+            condition=(Q(status=ResultStatus.REJECTED) & Q(code__isnull=False))
+            | (~Q(status=ResultStatus.REJECTED) & Q(code__isnull=True))
+            | Q(status__isnull=True),
+        ),
+    ]
+
+
+class InboxAction(models.Model):
+    """An action PersonalID put on the inbox (07 §6.2), kept by its action ID and processed once (D47).
+
+    The consumer writes the row and only then deletes the SQS message, so a crash between the two
+    loses nothing (04 V1c). The row keeps the envelope until the action is final, and everything else
+    after it, for dedup and audit: its digest, the submitter, `received_at`, what the vault checked,
+    its state and its result (D50; review B1.1). A parked verify keeps its envelope until it resolves.
+
+    `action_id` is as PersonalID sent it, so it has passed only the ID loop's step 1. The type, vault
+    key, Application and case are filled in as the vault checks them.
+    """
+
+    State = InboxState
+    WaitingFor = WaitingFor
+    Status = ResultStatus
+
+    action_id = models.CharField(max_length=64, unique=True)
+    submitter_uaid = models.CharField(max_length=10)
+    received_at = models.DateTimeField()  # PersonalID's clock (05 §7.3)
+    envelope_sha256 = models.CharField(max_length=64)
+    envelope = models.TextField(null=True, blank=True)
+    # A rejection decided when the message was taken in, before the envelope is opened.
+    intake_code = models.CharField(max_length=40, null=True, blank=True)
+    state = models.CharField(max_length=16, choices=InboxState.choices, default=InboxState.RECEIVED)
+    waiting_for = models.CharField(max_length=16, choices=WaitingFor.choices, null=True, blank=True)
+    vault = models.ForeignKey(Vault, on_delete=models.PROTECT, null=True, blank=True, related_name="+")
+    action_type = models.CharField(max_length=8, choices=ActionType.choices, null=True, blank=True)
+    vault_key = models.CharField(max_length=64, null=True, blank=True)
+    application_id = models.CharField(max_length=30, null=True, blank=True)
+    case_id = models.CharField(max_length=64, null=True, blank=True)
+    model_sha256 = models.CharField(max_length=64, null=True, blank=True)
+    status = models.CharField(max_length=8, choices=ResultStatus.choices, null=True, blank=True)
+    code = models.CharField(max_length=40, null=True, blank=True)
+    # The result object as sent (05 §6).
+    result = models.JSONField(null=True, blank=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    attempts, first_attempt_at, next_attempt_at, last_error_code = _retry_fields().values()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="inbox_action_formats",
+                condition=_format("action_id", ids.COMPOSITE_ID_SYNTAX, nullable=False)
+                & _format("submitter_uaid", ids.UAID, nullable=False)
+                & _format("envelope_sha256", ids.SHA256_HEX, nullable=False)
+                & _format("vault_key", ids.COMPOSITE_ID_SYNTAX)
+                & _format("application_id", ids.APPLICATION_ID)
+                & _format("case_id", ids.CASE_ID)
+                & _format("model_sha256", ids.SHA256_HEX)
+                & _format("intake_code", ids.CODE)
+                & _format("code", ids.CODE)
+                & _format("last_error_code", ids.SERVICE_ERROR_CODE),
+            ),
+            models.CheckConstraint(
+                name="inbox_action_choices_known",
+                condition=_one_of("state", InboxState)
+                & _one_of("waiting_for", WaitingFor, nullable=True)
+                & _one_of("action_type", ActionType, nullable=True)
+                & _one_of("status", ResultStatus, nullable=True),
+            ),
+            models.CheckConstraint(
+                name="inbox_action_envelope_until_final",
+                condition=(Q(state=InboxState.FINAL) & Q(envelope__isnull=True))
+                | (~Q(state=InboxState.FINAL) & Q(envelope__isnull=False)),
+            ),
+            models.CheckConstraint(
+                name="inbox_action_parked_shape",
+                condition=(Q(state=InboxState.PARKED) & _none_null("waiting_for", "vault", "vault_key"))
+                | (~Q(state=InboxState.PARKED) & Q(waiting_for__isnull=True)),
+            ),
+            *_final_shape("inbox_action"),
+        ]
+        indexes = [
+            models.Index(
+                fields=["next_attempt_at", "received_at"],
+                condition=Q(state=InboxState.RECEIVED),
+                name="inbox_action_due",
+            ),
+            models.Index(
+                fields=["vault", "vault_key", "received_at"],
+                condition=Q(state=InboxState.PARKED),
+                name="inbox_action_parked_key",
+            ),
+            models.Index(fields=["received_at"], condition=Q(state=InboxState.PARKED), name="inbox_action_parked_age"),
+            # A vault key's scored verifies, which the verify limit counts (D51).
+            models.Index(
+                fields=["vault", "vault_key", "processed_at"],
+                condition=Q(action_type=ActionType.VERIFY, status=ResultStatus.OK),
+                name="inbox_action_verify_scored",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.action_id
+
+
+class InboxCommand(models.Model):
+    """A command PersonalID put on the inbox (07 §6.2), kept by its command ID and processed once
+    (D47). `message` is the command as received: it passed the strict parser and the inbox command
+    wrapper's schema. A command whose arguments or issuer the vault refuses is kept with `intake_code`
+    `ARGS_INVALID`, so it is still answered."""
+
+    State = InboxState
+    Status = ResultStatus
+    IssuerKind = IssuerKind
+
+    command_id = models.UUIDField(unique=True)
+    command = models.CharField(max_length=40)
+    issued_at = models.DateTimeField()  # PersonalID's clock
+    issued_by_kind = models.CharField(max_length=20, choices=IssuerKind.choices)
+    issued_by_ref = models.CharField(max_length=20)  # a PersonalID primary key (R8)
+    message = models.JSONField()
+    intake_code = models.CharField(max_length=40, null=True, blank=True)
+    state = models.CharField(max_length=16, choices=InboxState.choices, default=InboxState.RECEIVED)
+    status = models.CharField(max_length=8, choices=ResultStatus.choices, null=True, blank=True)
+    code = models.CharField(max_length=40, null=True, blank=True)
+    result = models.JSONField(null=True, blank=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    attempts, first_attempt_at, next_attempt_at, last_error_code = _retry_fields().values()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="inbox_command_formats",
+                condition=_format("command", r"[a-z][a-z_]{0,39}", nullable=False)
+                & _format("issued_by_ref", r"[1-9][0-9]{0,18}", nullable=False)
+                & _format("intake_code", ids.CODE)
+                & _format("code", ids.CODE)
+                & _format("last_error_code", ids.SERVICE_ERROR_CODE),
+            ),
+            models.CheckConstraint(
+                name="inbox_command_choices_known",
+                condition=Q(state__in=[InboxState.RECEIVED, InboxState.FINAL])
+                & _one_of("issued_by_kind", IssuerKind)
+                & _one_of("status", ResultStatus, nullable=True),
+            ),
+            *_final_shape("inbox_command"),
+        ]
+        indexes = [
+            models.Index(
+                fields=["next_attempt_at", "issued_at"],
+                condition=Q(state=InboxState.RECEIVED),
+                name="inbox_command_due",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return str(self.command_id)
+
+
+class FlagNotice(models.Model):
+    """An anomaly PersonalID detected and refused at submission, forwarded so V3 reports it with the
+    vault's own (07 §6.2; D47 item 7). Recorded once, by its flag ID; it touches no entry. The IDs are
+    PersonalID's claims, so they are kept as sent, unchecked beyond their schema."""
+
+    flag_id = models.UUIDField(unique=True)
+    code = models.CharField(max_length=40)
+    vault_id = models.CharField(max_length=30)
+    application_id = models.CharField(max_length=30)
+    submitter_uaid = models.CharField(max_length=10)
+    received_at = models.DateTimeField()
+    action_type = models.CharField(max_length=8, choices=ActionType.choices)
+    action_id = models.CharField(max_length=64, null=True, blank=True)
+    vault_key = models.CharField(max_length=64, null=True, blank=True)
+    related_action_id = models.CharField(max_length=64, null=True, blank=True)
+    envelope_sha256 = models.CharField(max_length=64)
+    recorded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="flag_notice_formats",
+                condition=_format("code", ids.CODE, nullable=False)
+                & _format("vault_id", ids.VAULT_ID, nullable=False)
+                & _format("application_id", ids.APPLICATION_ID, nullable=False)
+                & _format("submitter_uaid", ids.UAID, nullable=False)
+                & _format("envelope_sha256", ids.SHA256_HEX, nullable=False)
+                & _format("action_id", ids.COMPOSITE_ID_SYNTAX)
+                & _format("vault_key", ids.COMPOSITE_ID_SYNTAX)
+                & _format("related_action_id", ids.COMPOSITE_ID_SYNTAX)
+                & _one_of("action_type", ActionType),
+            ),
+        ]
+        indexes = [models.Index(fields=["vault_id", "recorded_at"], name="flag_notice_by_vault")]
+
+    def __str__(self) -> str:
+        return str(self.flag_id)
+
+
+class OutgoingType(models.TextChoices):
+    ACTION_RESULT = "action_result"
+    COMMAND_RESULT = "command_result"
+    TRANSPORT_KEY_PUBLISHED = "transport_key_published"
+
+
+class OutgoingMessage(models.Model):
+    """A message for the outbox (07 §6.3), as the compact JSON it is sent as. It is written in the
+    transaction that makes the change it reports, so it exists exactly when that change commits, and
+    deleted once the outbox has taken it (`worker.sending`)."""
+
+    Type = OutgoingType
+
+    message_type = models.CharField(max_length=32, choices=OutgoingType.choices)
+    body = models.TextField()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="outgoing_message_type_known", condition=_one_of("message_type", OutgoingType)
+            ),
+        ]
+
+
+class DecisionKind(models.TextChoices):
+    DRAIN_INBOX_DLQ = "drain_inbox_dlq"
+
+
+class OperatorDecision(models.Model):
+    """An operator's request to the worker (08 §5.1), written by the operator's database login and
+    only read by the worker's. Draining the inbox's dead-letter queue is the first (08 §5.3); V1d adds
+    releasing held deletes and undoing them."""
+
+    Kind = DecisionKind
+
+    decision_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    kind = models.CharField(max_length=32, choices=DecisionKind.choices)
+    # The operator's IAM role session name, as the vault log records an operator (R8).
+    requested_by = models.CharField(max_length=128)
+    requested_at = models.DateTimeField(db_default=Now(), editable=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(name="operator_decision_kind_known", condition=_one_of("kind", DecisionKind)),
+        ]
+
+    def __str__(self) -> str:
+        return str(self.decision_id)
+
+
+class DecisionRun(models.Model):
+    """The worker carrying out one operator decision, once: claimed by creating this row."""
+
+    decision = models.OneToOneField(OperatorDecision, on_delete=models.PROTECT, related_name="run")
+    claimed_at = models.DateTimeField()
+    finished_at = models.DateTimeField(null=True, blank=True)
+    # For a drain: the messages taken into the inbox, and those left on the dead-letter queue.
+    taken = models.PositiveIntegerField(default=0)
+    left = models.PositiveIntegerField(default=0)

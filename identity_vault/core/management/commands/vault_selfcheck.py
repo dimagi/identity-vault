@@ -6,7 +6,7 @@ logs one `selfcheck.ok` or `selfcheck.failed` event per check, then `selfcheck.d
 - **database:** reachable, with every migration applied;
 - **database_logging:** PostgreSQL won't write statement text or row values into its own logs
   (`log_statement`, `log_min_error_statement`, `log_error_verbosity`; 08 §7);
-- **queues:** the inbox and outbox exist;
+- **queues:** the inbox, its dead-letter queue and the outbox exist;
 - **log bucket:** it exists, with object lock enabled;
 - **keys:** the fixed self-check vault's keys round-trip. A content key sealed with KMS's OAEP
   parameters unwraps, and a data key unwraps only under its own encryption context. With the local
@@ -14,9 +14,11 @@ logs one `selfcheck.ok` or `selfcheck.failed` event per check, then `selfcheck.d
   two real KMS keys for the self-check vault, which is right for vault-staging (V1b's live check,
   run as the worker role once I1a exists) but not for every production start.
 
-With `--setup-local` (local only) it first creates the queues and the bucket in the moto server.
+With `--setup-local` (local only) it first creates the queues and the bucket in the moto server. The
+inbox gets I1a's redrive policy: a message received 5 times moves to its dead-letter queue (07 §6.1).
 """
 
+import json
 import logging
 import secrets
 
@@ -42,6 +44,8 @@ logs.register_events(
 # A fixed, recognisable vault ID used only by this check, never by a real vault. Its keys persist
 # (in the local key directory, or in KMS with `--keys`) and are reused on each run.
 SELFCHECK_VAULT_ID = "vlt_" + "0" * 26
+# I1a's redrive policy for the inbox (07 §6.1): after 5 receives, a message moves to the DLQ.
+MAX_RECEIVE_COUNT = 5
 EXIT_CHECK_FAILED = 1
 EXIT_REFUSED = 2
 
@@ -80,6 +84,7 @@ class Command(BaseCommand):
             ("database", _check_database),
             ("database_logging", _check_database_logging),
             ("inbox_queue", lambda: _check_queue(sqs_client, vault_config.inbox_queue)),
+            ("inbox_dlq_queue", lambda: _check_queue(sqs_client, vault_config.inbox_dlq_queue)),
             ("outbox_queue", lambda: _check_queue(sqs_client, vault_config.outbox_queue)),
             ("log_bucket", lambda: _check_bucket(s3_client, vault_config.log_bucket)),
         ]
@@ -104,8 +109,11 @@ class Command(BaseCommand):
 
 
 def _setup_local(sqs_client, s3_client, vault_config) -> None:
-    for name in (vault_config.inbox_queue, vault_config.outbox_queue):
-        sqs_client.create_queue(QueueName=name)
+    dlq_url = sqs_client.create_queue(QueueName=vault_config.inbox_dlq_queue)["QueueUrl"]
+    dlq_arn = sqs_client.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    redrive = json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": MAX_RECEIVE_COUNT})
+    sqs_client.create_queue(QueueName=vault_config.inbox_queue, Attributes={"RedrivePolicy": redrive})
+    sqs_client.create_queue(QueueName=vault_config.outbox_queue)
     existing = {bucket["Name"] for bucket in s3_client.list_buckets().get("Buckets", [])}
     if vault_config.log_bucket not in existing:
         s3_client.create_bucket(

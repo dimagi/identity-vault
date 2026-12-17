@@ -1,8 +1,7 @@
 """Publishing a vault's transport key on the outbox (07 §6.3), against moto's SQS in-process.
 
-The message is checked field by field against 07 §6.3 and PR1a's
-`outbox-transport-key-published.v1.schema.json`. The vault validates against that schema itself
-once identity-protocols is a dependency (V1c, after PR1b).
+The message is checked field by field against 07 §6.3, and with identity-protocols'
+`check_message("outbox", …)`, which applies PR1a's schemas.
 """
 
 import base64
@@ -12,10 +11,12 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
+from identity_protocols import messages
 from moto import mock_aws
 
 from identity_vault import aws
-from identity_vault.core.vault_keys import publish_transport_key
+from identity_vault.core.models import Vault
+from identity_vault.core.vault_keys import create_vault_keys, transport_key_message
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.outbox import InvalidMessage, Outbox, OutboxUnavailable, timestamp, transport_key_published
 
@@ -45,9 +46,17 @@ def received(sqs, settings) -> list[dict]:
     return [json.loads(m["Body"]) for m in messages]
 
 
+def publish(command_id: str, provider, outbox: Outbox, now: datetime | None = None):
+    """`create_vault`'s key work and first reply, as the worker does them, sent at once."""
+    now = now or datetime.now(UTC)
+    key = create_vault_keys(VAULT_ID, provider, now=now)
+    outbox.send(transport_key_message(key, command_id, now))
+    return key
+
+
 def test_the_key_is_published_as_07_says(sqs, settings, provider, captured_logs):
     command_id = str(uuid.uuid4())
-    key = publish_transport_key(VAULT_ID, command_id, provider, Outbox(sqs))
+    key = publish(command_id, provider, Outbox(sqs))
     (message,) = received(sqs, settings)
     assert set(message) == {
         "ver",
@@ -68,14 +77,23 @@ def test_the_key_is_published_as_07_says(sqs, settings, provider, captured_logs)
     assert BASE64URL.fullmatch(message["public_key"])  # base64url, no padding
     padded = message["public_key"] + "=" * (-len(message["public_key"]) % 4)
     assert base64.urlsafe_b64decode(padded) == key.public_key == provider.transport_public_key(key.kid)
+    messages.check_message("outbox", message)
     (sent,) = [r for r in captured_logs.records if r["event"] == "outbox.sent"]
     assert (sent["type"], sent["kid"], sent["command_id"]) == ("transport_key_published", key.kid, command_id)
 
 
+def test_the_given_time_stamps_a_new_vault_and_the_message(sqs, settings, provider):
+    now = datetime(2027, 1, 15, 9, 12, 3, 120000, tzinfo=UTC)
+    publish(str(uuid.uuid4()), provider, Outbox(sqs), now=now)
+    (message,) = received(sqs, settings)
+    assert message["published_at"] == "2027-01-15T09:12:03.120Z"
+    assert Vault.objects.get(vault_id=VAULT_ID).created_at == now
+
+
 def test_a_repeated_command_publishes_the_same_key_again(sqs, settings, provider):
     first, second = str(uuid.uuid4()), str(uuid.uuid4())
-    publish_transport_key(VAULT_ID, first, provider, Outbox(sqs))
-    publish_transport_key(VAULT_ID, second, provider, Outbox(sqs))
+    publish(first, provider, Outbox(sqs))
+    publish(second, provider, Outbox(sqs))
     messages = received(sqs, settings)
     assert len(messages) == 2
     assert {m["public_key"] for m in messages} == {messages[0]["public_key"]}
@@ -83,16 +101,16 @@ def test_a_repeated_command_publishes_the_same_key_again(sqs, settings, provider
 
 
 @pytest.mark.parametrize("command_id", ["", "not-a-uuid", str(uuid.uuid4()).upper(), str(uuid.uuid1())])
-def test_a_malformed_command_id_is_refused_before_any_key_is_made(sqs, provider, tmp_path, command_id):
+def test_a_malformed_command_id_is_refused(sqs, provider, command_id):
+    key = create_vault_keys(VAULT_ID, provider)
     with pytest.raises(InvalidMessage):
-        publish_transport_key(VAULT_ID, command_id, provider, Outbox(sqs))
-    assert not (tmp_path / "keys").exists()
+        transport_key_message(key, command_id, datetime(2027, 1, 15, tzinfo=UTC))
 
 
 def test_an_unreachable_outbox_raises_and_logs_the_code_without_the_aws_error(sqs, provider, captured_logs):
     command_id = str(uuid.uuid4())
     with pytest.raises(OutboxUnavailable) as raised:
-        publish_transport_key(VAULT_ID, command_id, provider, Outbox(sqs, queue_name="no-such-queue"))
+        publish(command_id, provider, Outbox(sqs, queue_name="no-such-queue"))
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert raised.value.code == "AWS.SimpleQueueService.NonExistentQueue"
     (failed,) = [r for r in captured_logs.records if r["event"] == "outbox.send_failed"]

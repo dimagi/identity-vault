@@ -2,7 +2,7 @@
 
 import pytest
 
-from identity_vault.config import DEFAULT_LOCAL_KEY_DIR, ConfigError, load
+from identity_vault.config import DEFAULT_LOCAL_KEY_DIR, ConfigError, Limits, load
 from tests.support import KMS_ROLE_SETTINGS, SSO
 
 DEPLOYED = {
@@ -13,6 +13,7 @@ DEPLOYED = {
     "VAULT_DB_PASSWORD": "from-secrets-manager",
     "VAULT_DB_SSLROOTCERT": "/etc/ssl/rds-global-bundle.pem",
     "VAULT_INBOX_QUEUE": "inbox",
+    "VAULT_INBOX_DLQ_QUEUE": "inbox-dlq",
     "VAULT_OUTBOX_QUEUE": "outbox",
     "VAULT_LOG_BUCKET": "log",
     **KMS_ROLE_SETTINGS,
@@ -119,3 +120,37 @@ def test_deployed_reads_the_key_policy_roles():
 def test_key_policy_roles_must_be_exact_roles_in_one_account(setting, value):
     problem = "required" if not value else "invalid"
     assert refusal({"VAULT_ENVIRONMENT": "production", **DEPLOYED, setting: value}) == (setting, problem)
+
+
+def test_the_worker_limits_have_defaults_everywhere():
+    """OPS6 values, with defaults until they are set (D51)."""
+    expected = Limits(new_vaults_per_day=50, verify_limit=20, verify_window_hours=24)
+    assert load({"VAULT_ENVIRONMENT": "local"}).limits == expected
+    assert load({"VAULT_ENVIRONMENT": "production", **DEPLOYED}).limits == expected
+
+
+def test_the_worker_limits_can_be_set():
+    env = {"VAULT_NEW_VAULTS_PER_DAY": "0", "VAULT_VERIFY_LIMIT": "5", "VAULT_VERIFY_WINDOW_HOURS": "720"}
+    limits = load({"VAULT_ENVIRONMENT": "production", **DEPLOYED, **env}).limits
+    assert limits == Limits(new_vaults_per_day=0, verify_limit=5, verify_window_hours=720)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("VAULT_NEW_VAULTS_PER_DAY", "1001"),
+        ("VAULT_NEW_VAULTS_PER_DAY", "-1"),
+        ("VAULT_VERIFY_LIMIT", "0"),
+        ("VAULT_VERIFY_LIMIT", "20.5"),
+        ("VAULT_VERIFY_WINDOW_HOURS", "721"),
+        ("VAULT_VERIFY_WINDOW_HOURS", " 24"),
+    ],
+)
+def test_worker_limits_out_of_range_are_invalid(setting, value):
+    assert refusal({"VAULT_ENVIRONMENT": "production", **DEPLOYED, setting: value}) == (setting, "invalid")
+
+
+def test_deployed_requires_the_inbox_dead_letter_queue():
+    env = {"VAULT_ENVIRONMENT": "production", **DEPLOYED}
+    del env["VAULT_INBOX_DLQ_QUEUE"]
+    assert refusal(env) == ("VAULT_INBOX_DLQ_QUEUE", "required")
