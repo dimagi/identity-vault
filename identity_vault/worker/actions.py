@@ -1,4 +1,4 @@
-"""Processing an inbox action, once (04 V1c; 05 §7.2-§7.3; 07 §6.2).
+"""Processing an inbox action, once (04 V1c, V1d; 05 §7.2-§7.3; 07 §6.2).
 
 The worker claims a due row (`attempts.claim`), then works on it in one transaction holding the row:
 
@@ -24,8 +24,11 @@ The worker claims a due row (`attempts.claim`), then works on it in one transact
      enrolment arrives, and with no registered model until the model is registered (V2) (D33). Over
      the verify limit it is `RATE_LIMITED` (D51); otherwise it is scored by its modality's matcher,
      and its samples go with the envelope;
-   - **delete:** with no entry, pre-tombstones the key, and discards its parked verifies as
-     `ENTRY_WITHDRAWN` (D33). A delete of an existing entry is V1d's, and until then is `error` (D51).
+   - **delete:** checks the entry's case (`CASE_MISMATCH`, flagged), then withdraws the entry, or
+     pre-tombstones a key with no entry (`worker.deletes`; D33, D36), and discards the key's parked
+     verifies as `ENTRY_WITHDRAWN`. A key already withdrawn or pre-tombstoned stays so, and the
+     delete is recorded too. Over the delete rate limit (D53) it is held: it has taken effect, but
+     the row waits, unanswered, for an operator.
 3. **Answers** in the same transaction: the result is kept on the row, the envelope is dropped, the
    vault-log entry is written, and the result is queued for the outbox (`worker.sending`).
 
@@ -48,14 +51,13 @@ from identity_protocols import ids as protocol_ids
 from identity_protocols.actions import ActionType
 from identity_protocols.errors import Code, ProtocolError
 
-from identity_vault import logs, outbox
+from identity_vault import logs
 from identity_vault.core.models import (
     Application,
     Entry,
     InboxAction,
     InboxState,
     KeyRecord,
-    LogEvent,
     RegisteredModel,
     Vault,
     WaitingFor,
@@ -64,13 +66,17 @@ from identity_vault.core.vault_keys import current_key
 from identity_vault.keys import DecryptFailed, KeyProvider
 from identity_vault.keys.entries import SealedTemplates, open_templates, seal_templates
 from identity_vault.matching import MatcherRefused
-from identity_vault.worker import attempts, codes, locks, results, sending
+from identity_vault.worker import answers, attempts, codes, deletes, locks, results
 from identity_vault.worker.context import Context
 from identity_vault.worker.results import Final
 
 log = logging.getLogger("identity_vault.actions")
 logs.register_events(
-    "action.processed", "action.rejected", "action.failed", "action.retry", "action.parked", "expiry.done"
+    "action.failed",
+    "action.retry",
+    "action.parked",
+    "expiry.done",
+    "delete.held",
 )
 
 PARK_DAYS = resources.limits()["park_days"]
@@ -95,16 +101,21 @@ class Park:
     waiting_for: str
 
 
+@dataclass(frozen=True)
+class Hold:
+    """A device delete over the delete rate limit: it has taken effect, and its answer waits for an
+    operator to release or undo it (D36, D53)."""
+
+
 class Then(enum.Enum):
     """What an answer sets off for the vault key's parked verifies."""
 
     SCORE_PARKED = "score_parked"  # an enrolment arrived
-    DISCARD_PARKED = "discard_parked"  # a delete pre-tombstoned the key
 
 
 @dataclass(frozen=True)
 class Outcome:
-    answer: Final | Park
+    answer: Final | Park | Hold
     then: Then | None = None
 
 
@@ -134,10 +145,12 @@ def _settle(row: InboxAction, ctx: Context, now: datetime) -> None:
         failure = attempts.classify(error, row, now)
         row.refresh_from_db()  # the savepoint rolled back; the object may hold the failed attempt's state
         if failure.retry:
-            log.warning("action.retry", extra=_ids(row, error_code=failure.code, attempt=row.attempts), exc_info=error)
+            log.warning(
+                "action.retry", extra=answers.ids(row, error_code=failure.code, attempt=row.attempts), exc_info=error
+            )
             _retry(row, failure.code, now)
         else:
-            log.error("action.failed", extra=_ids(row, error_code=failure.code), exc_info=error)
+            log.error("action.failed", extra=answers.ids(row, error_code=failure.code), exc_info=error)
             row.last_error_code = failure.code
             row.action_type, row.vault_key = results.header_echo(row.envelope)
             _answer(row, Outcome(results.failed()), ctx, now)
@@ -215,7 +228,9 @@ def _open(row: InboxAction, ctx: Context) -> Checked | Final:
 
 def _enrol(row: InboxAction, checked: Checked, entry: Entry | None, ctx: Context) -> Outcome:
     if entry is not None and entry.status == Entry.Status.PRE_TOMBSTONE:
-        # The delete came first (D33). The templates are discarded with the envelope.
+        # The delete came first (D33). The templates are discarded with the envelope, and the
+        # pre-tombstone records it: undoing the delete can't bring them back.
+        deletes.discarded(entry, ctx.now())
         same_case = entry.case_id is None or entry.case_id == row.case_id
         return Outcome(results.rejected(codes.ENTRY_WITHDRAWN if same_case else codes.CASE_MISMATCH))
     if entry is not None:
@@ -294,70 +309,39 @@ def _sealed(entry: Entry) -> SealedTemplates:
 
 
 def _delete(row: InboxAction, checked: Checked, entry: Entry | None, ctx: Context) -> Outcome:
-    if entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE:
-        return Outcome(results.failed())  # deleting an entry is V1d's; until then, `error` (D51)
-    if entry is None:
-        Entry.objects.create(
-            vault=checked.vault,
-            vault_key=row.vault_key,
-            status=Entry.Status.PRE_TOMBSTONE,
-            case_id=row.case_id,
-            delete_action_id=row.action_id,
-            deleted_at=ctx.now(),
-            created_at=ctx.now(),
-        )
-        LogEvent.objects.create(
-            vault=checked.vault,
-            kind=LogEvent.Kind.PRE_TOMBSTONE,
-            actor_kind=LogEvent.ActorKind.UAID,
-            actor_ref=row.submitter_uaid,
-            action_type=ActionType.DELETE,
-            action_id=row.action_id,
-            vault_key=row.vault_key,
-            envelope_sha256=row.envelope_sha256,
-            case_id=row.case_id,
-            reason=checked.record["reason"],
-        )
-    # A delete never parks; the key's parked verifies are discarded unscored (D33).
-    return Outcome(results.ok({"tombstoned": True}), then=Then.DISCARD_PARKED)
+    if entry is not None and entry.status != Entry.Status.PRE_TOMBSTONE and entry.case_id != row.case_id:
+        # A guard against a delete pointing at the wrong entry, not a security control (D36). An
+        # already withdrawn entry is checked too, so a wrong delete is flagged either way.
+        return Outcome(results.rejected(codes.CASE_MISMATCH))
+    delete = deletes.Delete.device(row, checked.vault, checked.record["reason"], ctx.now())
+    deletion = deletes.take_effect(delete, entry, ctx.limits)
+    return Outcome(Hold() if deletion.is_held else deletes.ok())
 
 
 def _answer(row: InboxAction, outcome: Outcome, ctx: Context, now: datetime) -> None:
     if isinstance(outcome.answer, Park):
         _park(row, outcome.answer)
         return
-    finalize(row, outcome.answer, now)
+    if isinstance(outcome.answer, Hold):
+        _hold(row)
+    else:
+        answers.finalize(row, outcome.answer, now)
     if outcome.then is Then.SCORE_PARKED:
         _score_parked(row, ctx, now)
-    elif outcome.then is Then.DISCARD_PARKED:
-        for parked in _parked(row.vault, row.vault_key):
-            finalize(parked, results.rejected(codes.ENTRY_WITHDRAWN), now)
 
 
 def _score_parked(enrolment: InboxAction, ctx: Context, now: datetime) -> None:
     """An enrolment's parked verifies, oldest first by PersonalID's `received_at` (05 §7.3), each
     settled on its own: one that fails doesn't undo the enrolment."""
     expired_before = now - timedelta(days=PARK_DAYS)
-    for parked in _parked(enrolment.vault, enrolment.vault_key, WaitingFor.ENROLMENT):
+    for parked in answers.parked(enrolment.vault, enrolment.vault_key, WaitingFor.ENROLMENT):
         if parked.received_at <= expired_before:
-            finalize(parked, results.rejected(codes.ENROLMENT_NOT_RECEIVED), now)
+            answers.finalize(parked, results.rejected(codes.ENROLMENT_NOT_RECEIVED), now)
             continue
         # Its retries count from here, not from when it parked.
         parked.first_attempt_at = now
         parked.save(update_fields=["first_attempt_at"])
         _settle(parked, ctx, now)
-
-
-def _parked(vault: Vault, vault_key: str, waiting_for: str | None = None):
-    """The key's parked verifies, oldest first, each locked as it is reached, so only one envelope is
-    in memory at a time. The caller holds the vault key's lock."""
-    rows = InboxAction.objects.filter(state=InboxState.PARKED, vault=vault, vault_key=vault_key)
-    if waiting_for is not None:
-        rows = rows.filter(waiting_for=waiting_for)
-    for pk in list(rows.order_by("received_at", "pk").values_list("pk", flat=True)):
-        row = InboxAction.objects.select_for_update().filter(pk=pk, state=InboxState.PARKED).first()
-        if row is not None:
-            yield row
 
 
 def expire_parked(ctx: Context, batch: int = 100) -> int:
@@ -376,7 +360,7 @@ def expire_parked(ctx: Context, batch: int = 100) -> int:
                 continue  # resolved meanwhile
             waited_for_enrolment = row.waiting_for == WaitingFor.ENROLMENT
             code = codes.ENROLMENT_NOT_RECEIVED if waited_for_enrolment else codes.MODEL_NOT_REGISTERED
-            finalize(row, results.rejected(code), now)
+            answers.finalize(row, results.rejected(code), now)
             expired += 1
     if expired:
         log.info("expiry.done", extra={"count": expired})
@@ -396,40 +380,17 @@ def _unwrap_with(provider: KeyProvider) -> envelope.Unwrap:
     return unwrap
 
 
-def finalize(row: InboxAction, final: Final, now: datetime) -> None:
-    """Answer the action: keep its result, drop its envelope, log it, and queue the result.
-
-    The vault log names the action by its envelope's digest, and by its action ID and vault key only
-    once they have passed the ID loop (the row then names its Application), since the log can't be
-    deleted."""
-    result = results.result_object(row.action_id, row.action_type, row.vault_key, final, now)
-    row.state = InboxState.FINAL
-    row.waiting_for = None
-    row.envelope = None
-    row.status, row.code, row.result, row.processed_at = final.status, final.code, result, now
+def _hold(row: InboxAction) -> None:
+    """Keep the delete waiting, unanswered, for an operator; its alert is `delete.held` (D50 A2)."""
+    row.state = InboxState.HELD
     row.save()
-    ids_passed = row.application_id is not None
-    LogEvent.objects.create(
-        vault=row.vault,
-        kind=LogEvent.Kind.ACTION,
-        action_type=row.action_type,
-        actor_kind=LogEvent.ActorKind.UAID,
-        actor_ref=row.submitter_uaid,
-        action_id=row.action_id if ids_passed else None,
-        vault_key=row.vault_key if ids_passed else None,
-        envelope_sha256=row.envelope_sha256,
-        case_id=row.case_id,
-        code=final.code,
-    )
-    sending.queue(outbox.action_result(row.action_id, result))
-    status = {"status": final.status, **({"code": final.code} if final.code else {})}
-    log.info("action.rejected" if final.code else "action.processed", extra=_ids(row, **status))
+    log.warning("delete.held", extra=answers.ids(row))
 
 
 def _park(row: InboxAction, park: Park) -> None:
     row.state, row.waiting_for = InboxState.PARKED, park.waiting_for
     row.save()
-    log.info("action.parked", extra=_ids(row, status=park.waiting_for))
+    log.info("action.parked", extra=answers.ids(row, status=park.waiting_for))
 
 
 def _retry(row: InboxAction, code: str, now: datetime) -> None:
@@ -439,11 +400,3 @@ def _retry(row: InboxAction, code: str, now: datetime) -> None:
         row.state, row.waiting_for = InboxState.RECEIVED, None
         row.next_attempt_at = now + attempts.backoff(row.attempts + 1)
     row.save(update_fields=["last_error_code", "state", "waiting_for", "next_attempt_at"])
-
-
-def _ids(row: InboxAction, **extra) -> dict:
-    vault_id = row.vault.vault_id if row.vault_id else None
-    return {
-        **logs.checked(action_id=row.action_id, type=row.action_type, vault_id=vault_id),
-        **logs.checked(**extra),
-    }

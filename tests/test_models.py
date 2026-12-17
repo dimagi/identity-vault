@@ -11,12 +11,15 @@ from django.utils import timezone
 from identity_vault.core.models import (
     AppendOnlyViolation,
     Application,
+    DecisionRun,
+    Deletion,
     Entry,
     FlagNotice,
     InboxAction,
     InboxCommand,
     KeyRecord,
     LogEvent,
+    OperatorDecision,
     RegisteredModel,
     Vault,
 )
@@ -164,8 +167,17 @@ def test_key_material_is_all_present_or_all_gone(vault):
     assert_refused(withdrawn(vault, at_rest_key_id=None), "entry_key_material_together")
 
 
-def test_a_withdrawn_entry_needs_its_purge_time(vault):
-    assert_refused(withdrawn(vault, purge_after=None), "entry_withdrawn_shape")
+def test_a_withdrawn_entry_needs_its_withdrawal_time(vault):
+    assert_refused(withdrawn(vault, withdrawn_at=None), "entry_withdrawn_shape")
+
+
+def test_a_held_delete_leaves_its_entry_with_no_purge_time(vault):
+    withdrawn(vault, purge_after=None).save()
+
+
+def test_a_held_delete_cant_be_purged(vault):
+    keys_gone = {"at_rest_key_id": None, "wrapped_data_key": None, "nonce": None, "ciphertext": None}
+    assert_refused(withdrawn(vault, purge_after=None, purged_at=timezone.now(), **keys_gone), "entry_purged_shape")
 
 
 @pytest.mark.parametrize(
@@ -349,11 +361,22 @@ def final(**overrides) -> dict:
     return {**fields, "processed_at": timezone.now(), **overrides}
 
 
+HELD = {"state": "held", "action_type": "delete", "vault_key": VAULT_KEY, "application_id": "app_" + "c" * 26}
+
+
 def test_each_inbox_action_shape_saves(vault):
     inbox_action().save()
     inbox_action(action_id="ab-12-anything", **final(status="rejected", code="ID_SCHEME_UNKNOWN")).save()
     parked = {"state": "parked", "waiting_for": "enrolment", "vault": vault, "vault_key": VAULT_KEY}
     inbox_action(action_id=f"uk-1-{UAID}-1b4e28ba-2fa1-41d2-883f-0016d3cca427", **parked).save()
+    # A held delete keeps its envelope and has no result until it is released or undone.
+    inbox_action(action_id=f"uk-1-{UAID}-6ba7b810-9dad-41d1-80b4-00c04fd430c8", vault=vault, **HELD).save()
+
+
+@pytest.mark.parametrize("missing", ["vault", "vault_key", "application_id"])
+def test_a_held_action_is_a_checked_delete(vault, missing):
+    assert_refused(inbox_action(**{"vault": vault, **HELD, missing: None}), "inbox_action_held_shape")
+    assert_refused(inbox_action(vault=vault, **{**HELD, "action_type": "verify"}), "inbox_action_held_shape")
 
 
 def test_an_action_id_is_kept_once(vault):
@@ -494,3 +517,143 @@ def test_a_model_is_registered_once_per_vault(vault):
 )
 def test_a_registered_model_is_refused_out_of_range(vault, overrides):
     assert_refused(registered_model(vault, **overrides), "registered_model_values")
+
+
+COMMAND_ID = uuid.UUID("9b2f6a3e-5c1d-4e8f-a7b0-3d2c1e0f9a8b")
+
+
+def device_deletion(vault, **overrides) -> Deletion:
+    fields = {
+        "vault": vault,
+        "vault_key": VAULT_KEY,
+        "source": Deletion.Source.DEVICE,
+        "action_id": ENROL_ID,
+        "submitter_uaid": UAID,
+        "by_enroller": True,
+        "pre_tombstoned": False,
+        "case_id": "case-1",
+        "reason": Deletion.Reason.CONSENT_WITHDRAWN,
+        "deleted_at": timezone.now(),
+    }
+    return Deletion(**{**fields, **overrides})
+
+
+def admin_deletion(vault, **overrides) -> Deletion:
+    fields = {
+        "vault": vault,
+        "vault_key": VAULT_KEY,
+        "source": Deletion.Source.ADMIN,
+        "command_id": COMMAND_ID,
+        "pre_tombstoned": False,
+        "reason": Deletion.Reason.OTHER,
+        "deleted_at": timezone.now(),
+    }
+    return Deletion(**{**fields, **overrides})
+
+
+def test_each_deletion_shape_saves(vault):
+    device_deletion(vault, held_at=timezone.now(), released_at=timezone.now()).save()
+    other_key = f"uk-1-{UAID}-1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+    admin_deletion(vault, vault_key=other_key, pre_tombstoned=True).save()
+
+
+@pytest.mark.parametrize(
+    ("make", "overrides", "constraint"),
+    [
+        (device_deletion, {"submitter_uaid": None}, "deletion_source_shape"),
+        (device_deletion, {"action_id": None}, "deletion_source_shape"),
+        (device_deletion, {"command_id": COMMAND_ID}, "deletion_source_shape"),
+        (admin_deletion, {"held_at": timezone.now()}, "deletion_source_shape"),
+        (admin_deletion, {"submitter_uaid": UAID}, "deletion_source_shape"),
+        (admin_deletion, {"by_enroller": False}, "deletion_source_shape"),
+        (device_deletion, {"pre_tombstoned": True}, "deletion_enroller_known"),
+        (device_deletion, {"released_at": timezone.now()}, "deletion_released_once_held"),
+        (device_deletion, {"reason": "bored"}, "deletion_choices_known"),
+        (device_deletion, {"source": "operator"}, "deletion_choices_known"),
+        (device_deletion, {"vault_key": "uk-1-x"}, "deletion_formats"),
+        (device_deletion, {"case_id": "a case"}, "deletion_formats"),
+    ],
+)
+def test_a_deletion_is_refused_out_of_shape(vault, make, overrides, constraint):
+    assert_refused(make(vault, **overrides), constraint)
+
+
+def test_a_vault_key_can_have_several_deletes(vault):
+    """An entry stays withdrawn while any of its deletes stands (D53)."""
+    device_deletion(vault).save()
+    admin_deletion(vault).save()
+    assert Deletion.objects.filter(vault_key=VAULT_KEY).standing().count() == 2
+
+
+def test_which_deletes_stand_and_which_are_held(vault):
+    now = timezone.now()
+    held = device_deletion(vault, held_at=now)
+    held.save()
+    assert held.is_held and list(Deletion.objects.held()) == [held]
+    Deletion.objects.update(released_at=now)
+    held.refresh_from_db()
+    assert not held.is_held and not Deletion.objects.held().exists()
+    Deletion.objects.update(undone_at=now)
+    assert not Deletion.objects.standing().exists()
+    assert (held.ref, str(admin_deletion(vault))) == (ENROL_ID, str(COMMAND_ID))
+
+
+def test_only_a_pre_tombstone_records_a_discarded_enrolment(vault):
+    pre_tombstone(vault, discarded_enrolment_at=timezone.now()).save()
+    other = f"uk-1-{UAID}-1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+    assert_refused(active_entry(vault, vault_key=other, discarded_enrolment_at=timezone.now()), "entry_active_shape")
+    assert_refused(withdrawn(vault, vault_key=other, discarded_enrolment_at=timezone.now()), "entry_withdrawn_shape")
+
+
+def decision(**overrides) -> OperatorDecision:
+    fields = {
+        "kind": "undo_delete",
+        "requested_by": "ops-person",
+        "delete_action_id": ENROL_ID,
+        "reason": "mistaken_delete",
+    }
+    return OperatorDecision(**{**fields, **overrides})
+
+
+def test_each_decision_shape_saves(vault):
+    OperatorDecision(kind="drain_inbox_dlq", requested_by="ops-person").save()
+    decision().save()
+    decision(delete_action_id=None, delete_command_id=COMMAND_ID).save()
+    decision(kind="release_held_delete", reason="reviewed").save()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"delete_action_id": None}, "operator_decision_kind_shape"),
+        ({"delete_command_id": COMMAND_ID}, "operator_decision_kind_shape"),
+        ({"reason": None}, "operator_decision_kind_shape"),
+        ({"kind": "drain_inbox_dlq"}, "operator_decision_kind_shape"),
+        (
+            {"kind": "release_held_delete", "delete_action_id": None, "delete_command_id": COMMAND_ID},
+            "operator_decision_kind_shape",
+        ),
+        ({"reason": "because"}, "operator_decision_choices_known"),
+        ({"kind": "purge_now"}, "operator_decision_choices_known"),
+        ({"delete_action_id": "uk-1-x"}, "operator_decision_formats"),
+    ],
+)
+def test_a_decision_is_refused_out_of_shape(vault, overrides, constraint):
+    assert_refused(decision(**overrides), constraint)
+
+
+def test_a_decision_runs_outcome_is_known(vault):
+    made = decision()
+    made.save()
+    assert_refused(
+        DecisionRun(decision=made, claimed_at=timezone.now(), outcome="maybe"), "decision_run_outcome_known"
+    )
+    DecisionRun(decision=made, claimed_at=timezone.now(), outcome=DecisionRun.Outcome.UNDONE).save()
+
+
+@pytest.mark.parametrize("kind", [LogEvent.Kind.DECISION, LogEvent.Kind.RELEASE, LogEvent.Kind.UNDO])
+def test_a_release_or_undo_names_its_decision(vault, kind):
+    event = LogEvent(vault=vault, kind=kind, actor_kind="operator", actor_ref="ops-person", vault_key=VAULT_KEY)
+    assert_refused(event, "log_event_kind_shape")
+    event.decision_id = uuid.uuid4()
+    event.save()

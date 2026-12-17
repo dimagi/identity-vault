@@ -9,7 +9,17 @@ from identity_protocols import messages
 from identity_protocols_vectors import matching
 
 from identity_vault.config import Limits
-from identity_vault.core.models import Application, InboxCommand, KeyRecord, LogEvent, OutgoingMessage, Vault
+from identity_vault.core.models import (
+    Application,
+    Deletion,
+    Entry,
+    InboxCommand,
+    KeyRecord,
+    LogEvent,
+    OutgoingMessage,
+    RegisteredModel,
+    Vault,
+)
 from identity_vault.keys import KeyServiceError
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.worker import attempts, commands, intake
@@ -196,34 +206,15 @@ def test_retiring_a_key_the_vault_doesnt_have_is_refused(provider, args, code):
     assert (answer["status"], answer["code"]) == ("rejected", code)
 
 
-@pytest.mark.parametrize(
-    ("name", "args"),
-    [
-        (
-            "delete_entry",
-            {
-                "vault_id": VAULT_ID,
-                "application_id": APP_ID,
-                "vault_key": "uk-1-k3f9q2abcd-0f8fad5b-d9cb-469f-a165-70867728950e",
-                "reason": "consent_withdrawn",
-            },
-        ),
-        (
-            "register_model",
-            {
-                "vault_id": VAULT_ID,
-                "model_sha256": "a" * 64,
-                "files": [
-                    {"role": r, "sha256": "b" * 64} for r in ("embedding_weights", "landmarker", "model_config")
-                ],
-                "model_config": "{}",
-            },
-        ),
-    ],
-)
-def test_commands_for_later_units_are_error_until_then(provider, name, args):
-    """D51: `delete_entry` is V1d's and `register_model` V2's."""
-    (answer,) = run(command(name, args), provider)
+def test_register_model_is_error_until_v2(provider):
+    """D51: `register_model` is V2's."""
+    args = {
+        "vault_id": VAULT_ID,
+        "model_sha256": "a" * 64,
+        "files": [{"role": r, "sha256": "b" * 64} for r in ("embedding_weights", "landmarker", "model_config")],
+        "model_config": "{}",
+    }
+    (answer,) = run(command("register_model", args), provider)
     assert (answer["status"], answer["code"], answer["result"]) == ("error", None, None)
 
 
@@ -261,3 +252,117 @@ def test_the_answer_is_kept_on_the_row(provider):
     run(message, provider)
     row = InboxCommand.objects.get(command_id=uuid.UUID(message["command_id"]))
     assert (row.status, row.result["result"]) == ("ok", {"kid": f"{VAULT_ID}:t1"})
+
+
+# delete_entry, an admin delete (04 V1d; D47)
+
+
+@pytest.fixture
+def enrolled(provider):
+    """The `vault-verify-after-delete` vector's vault, with its entry enrolled."""
+    vector = scenario("vault-verify-after-delete")
+    seed_vault(vector, provider)
+    run_step(vector, 0, provider)
+    entry = Entry.objects.get()
+    application = Application.objects.get(vault=entry.vault)
+    return vector, entry, {"vault_id": entry.vault.vault_id, "application_id": application.application_id}
+
+
+def delete_entry(names: dict, vault_key: str, **args) -> dict:
+    return command("delete_entry", {**names, "vault_key": vault_key, "reason": "consent_withdrawn", **args}, ref="42")
+
+
+def test_the_admin_delete_before_enrol_vector_runs_as_expected(provider):
+    vector = scenario("ooo-admin-delete-before-enrol")
+    seed_vault(vector, provider)
+    for step in vector["expect"]["vault"]["steps"]:
+        emitted = run_step(vector, step["step"], provider)
+        assert matching.check_step(step["outbox"], emitted, ordered=step.get("ordered", False)) == [], step["step"]
+
+
+def test_an_admin_delete_withdraws_the_entry_with_no_case_check(provider, enrolled):
+    vector, entry, names = enrolled
+    (answer,) = run(delete_entry(names, entry.vault_key), provider)
+    assert (answer["status"], answer["result"]) == ("ok", {"tombstoned": True, "pre_tombstoned": False})
+    entry.refresh_from_db()
+    assert (entry.status, entry.purge_after) == ("withdrawn", NOW + timedelta(hours=72))
+    deletion = Deletion.objects.get()
+    assert (deletion.source, deletion.command_id, deletion.submitter_uaid) == (
+        "admin",
+        uuid.UUID(answer["command_id"]),
+        None,
+    )
+    assert (deletion.by_enroller, deletion.case_id) == (None, None)
+    event = LogEvent.objects.get(kind=LogEvent.Kind.WITHDRAW)
+    assert (event.actor_kind, event.actor_ref, str(event.command_id)) == (
+        "personalid_admin",
+        "42",
+        answer["command_id"],
+    )
+
+
+def test_an_admin_delete_of_a_key_with_no_entry_pre_tombstones_it(provider, enrolled):
+    _, entry, names = enrolled
+    other_key = entry.vault_key[:-12] + "000000000000"
+    (answer,) = run(delete_entry(names, other_key), provider)
+    assert answer["result"] == {"tombstoned": True, "pre_tombstoned": True}
+    assert Entry.objects.get(vault_key=other_key).status == "pre_tombstone"
+
+
+def test_a_second_admin_delete_is_recorded_and_the_entry_stays_withdrawn(provider, enrolled):
+    """An entry stays withdrawn while any of its deletes stands, so each delete is recorded (D53)."""
+    _, entry, names = enrolled
+    run(delete_entry(names, entry.vault_key), provider)
+    (answer,) = run(delete_entry(names, entry.vault_key), provider)
+    assert answer["result"] == {"tombstoned": True, "pre_tombstoned": False}
+    assert Deletion.objects.count() == 2
+    entry.refresh_from_db()
+    assert entry.status == "withdrawn"
+
+
+def test_an_admin_delete_discards_the_keys_parked_verifies(provider, enrolled):
+    vector, entry, names = enrolled
+    RegisteredModel.objects.all().delete()  # so the verify parks for its model
+    run_step(vector, 2, provider)
+    sent = run(delete_entry(names, entry.vault_key), provider)
+    assert sorted(m["type"] for m in sent) == ["action_result", "command_result"]
+    (verify,) = [m for m in sent if m["type"] == "action_result"]
+    assert (verify["result"]["status"], verify["result"]["code"]) == ("rejected", "ENTRY_WITHDRAWN")
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"vault_id": "vlt_" + "z" * 26}, "VAULT_UNKNOWN"),
+        ({"application_id": "app_" + "z" * 26}, "APPLICATION_UNKNOWN"),
+    ],
+)
+def test_an_admin_delete_naming_what_the_vault_lacks_is_refused(provider, enrolled, change, code):
+    _, entry, names = enrolled
+    (answer,) = run(delete_entry({**names, **change}, entry.vault_key), provider)
+    assert (answer["status"], answer["code"]) == ("rejected", code)
+    assert Entry.objects.get().status == "active"
+
+
+def test_an_admin_delete_of_a_key_its_application_doesnt_allow_is_args_invalid(provider, enrolled):
+    _, entry, names = enrolled
+    Application.objects.filter(application_id=names["application_id"]).update(id_schemes=["ab-1"])
+    (answer,) = run(delete_entry(names, entry.vault_key), provider)
+    assert (answer["status"], answer["code"]) == ("rejected", "ARGS_INVALID")
+    assert Entry.objects.get().status == "active"
+
+
+def test_admin_deletes_are_never_held(provider, enrolled):
+    """D47: the delete rate limit counts and holds device deletes only, however tight it is."""
+    _, entry, names = enrolled
+    tight = Limits(
+        new_vaults_per_day=50,
+        verify_limit=20,
+        verify_window_hours=24,
+        deletes_per_submitter_hour=1,
+        non_enroller_deletes_per_submitter_day=1,
+    )
+    for vault_key in (entry.vault_key, entry.vault_key[:-12] + "000000000000", entry.vault_key[:-12] + "111111111111"):
+        (answer,) = run(delete_entry(names, vault_key), provider, limits=tight)
+        assert answer["status"] == "ok"
+    assert not Deletion.objects.filter(held_at__isnull=False).exists()

@@ -1,4 +1,4 @@
-"""identity-protocols' scenario vectors, the vault's party, run through the real worker (04 V1c).
+"""identity-protocols' scenario vectors, the vault's party, run through the real worker (04 V1c, V1d).
 
 The runner follows the vectors README's rules:
 - it runs a vector unless its `requires` names a unit that hasn't landed;
@@ -30,11 +30,11 @@ from identity_vault.worker.context import Context
 from identity_vault.worker.intake import InboxQueue
 from identity_vault.worker.loop import Worker
 from identity_vault.worker.results import FLAGGED_CODES
-from tests.builders import at, body, seed_vault
+from tests.builders import at, body, create_log_bucket, seed_vault
 
 pytestmark = pytest.mark.django_db
 
-LANDED = {"V1b", "V1c"}
+LANDED = {"V1b", "V1c", "V1d"}
 EVENTS = {"deliver", "tick", "submit"}  # `submit` is PersonalID's, so the vault skips it
 EXPECT_KEYS = {"steps", "entries", "pending", "flagged"}
 ENTRY_STATES = {"active": "active", "withdrawn": "tombstoned", "pre_tombstone": "pre_tombstoned"}
@@ -44,11 +44,11 @@ RUNNABLE = [v for v in VAULT_VECTORS if set(v["requires"]["vault"]) <= LANDED]
 
 
 def test_the_vectors_this_unit_runs():
-    """19 of the vault's 40; the rest need V1d (deletes of existing entries) or V2 (models)."""
+    """24 of the vault's 40; the rest need V2 (models)."""
     assert len(VAULT_VECTORS) == 40
-    assert len(RUNNABLE) == 19
+    assert len(RUNNABLE) == 24
     later = {unit for v in VAULT_VECTORS for unit in v["requires"]["vault"]} - LANDED
-    assert later == {"V1d", "V2"}
+    assert later == {"V2"}
 
 
 def test_the_matchers_the_vectors_assume_are_the_vaults():
@@ -95,6 +95,7 @@ def sqs(settings):
         client = aws.client("sqs")
         for queue in (settings.VAULT.inbox_queue, settings.VAULT.inbox_dlq_queue, settings.VAULT.outbox_queue):
             client.create_queue(QueueName=queue)
+        create_log_bucket(settings)
         yield client
 
 

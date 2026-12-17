@@ -14,6 +14,12 @@ logs one `selfcheck.ok` or `selfcheck.failed` event per check, then `selfcheck.d
   two real KMS keys for the self-check vault, which is right for vault-staging (V1b's live check,
   run as the worker role once I1a exists) but not for every production start.
 
+With `--worker`, run as the worker's database login, it also checks that login can't do what
+`core.grants.WORKER_REFUSED` lists, on any column, nor change any vault-log column but `shipped_at`,
+and that it neither owns a table nor can act as a role that does (04 I1a). The worker's deployed task
+is to run it (I1b), since releases and undos rely on the worker's login being unable to write
+operator decisions (04 V1d).
+
 With `--setup-local` (local only) it first creates the queues and the bucket in the moto server. The
 inbox gets I1a's redrive policy: a message received 5 times moves to its dead-letter queue (07 §6.1).
 """
@@ -29,6 +35,7 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 from identity_vault import aws, logs
+from identity_vault.core import grants
 from identity_vault.keys import KMS_RSAES_OAEP_SHA_256, DecryptFailed, encryption_context, get_provider
 
 log = logging.getLogger("identity_vault.selfcheck")
@@ -69,8 +76,11 @@ class Command(BaseCommand):
         parser.add_argument(
             "--keys", action="store_true", help="With the kms provider, round-trip the self-check vault's keys too."
         )
+        parser.add_argument(
+            "--worker", action="store_true", help="Run as the worker's login: check it can't write what it mustn't."
+        )
 
-    def handle(self, *args, setup_local: bool = False, keys: bool = False, **options):
+    def handle(self, *args, setup_local: bool = False, keys: bool = False, worker: bool = False, **options):
         vault_config = settings.VAULT
         if setup_local and not vault_config.is_local:
             log.error("selfcheck.refused", extra={"check": "setup_local"})
@@ -90,6 +100,8 @@ class Command(BaseCommand):
         ]
         if vault_config.key_provider == "local" or keys:
             checks.append(("keys", lambda: _check_keys(vault_config)))
+        if worker:
+            checks.append(("worker_grants", _check_worker_grants))
 
         failures = 0
         for name, check in checks:
@@ -141,6 +153,35 @@ def _check_database_logging() -> None:
             row = cursor.fetchone()
             if row is None or row[0] != required:
                 raise SelfCheckFailed("database logging unsafe")
+
+
+# What the worker's login must not be able to do, whatever else it was granted.
+# Privileges that column grants can carry, which `has_table_privilege` doesn't see.
+_COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
+
+
+def _check_worker_grants() -> None:
+    with connection.cursor() as cursor:
+        # Owning a table, or being able to act as a role that does, could disable the log's triggers.
+        cursor.execute(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()"
+            " AND pg_has_role(current_user, tableowner, 'MEMBER')"
+        )
+        if cursor.fetchone()[0]:
+            raise SelfCheckFailed("worker owns tables")
+        for table, privileges in grants.WORKER_REFUSED:
+            for privilege in privileges:
+                check = "has_any_column_privilege" if privilege in _COLUMN_PRIVILEGES else "has_table_privilege"
+                cursor.execute(f"SELECT {check}(current_user, %s, %s)", [table, privilege])
+                if cursor.fetchone()[0]:
+                    raise SelfCheckFailed("worker over-granted")
+        cursor.execute(
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'core_logevent'"
+            " AND column_name <> 'shipped_at'"
+            " AND has_column_privilege(current_user, 'core_logevent', column_name, 'UPDATE')"
+        )
+        if cursor.fetchone()[0]:
+            raise SelfCheckFailed("worker over-granted")
 
 
 def _check_queue(sqs_client, name: str) -> None:

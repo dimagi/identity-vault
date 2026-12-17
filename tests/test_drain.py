@@ -18,7 +18,7 @@ from identity_vault.worker import drain, intake
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import InboxQueue
 from identity_vault.worker.loop import Worker
-from tests.builders import at, body, scenario, seed_vault
+from tests.builders import at, body, create_log_bucket, scenario, seed_vault
 
 pytestmark = pytest.mark.django_db
 
@@ -30,6 +30,7 @@ def setup(settings, tmp_path, monkeypatch):
         sqs = aws.client("sqs")
         for queue in (settings.VAULT.inbox_queue, settings.VAULT.inbox_dlq_queue, settings.VAULT.outbox_queue):
             sqs.create_queue(QueueName=queue)
+        create_log_bucket(settings)
         dlq = sqs.get_queue_url(QueueName=settings.VAULT.inbox_dlq_queue)["QueueUrl"]
         vector = scenario("results-left-entry-left-samples")
         provider = LocalKeyProvider(tmp_path / "keys")

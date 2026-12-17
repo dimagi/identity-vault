@@ -130,9 +130,26 @@ def test_the_worker_limits_have_defaults_everywhere():
 
 
 def test_the_worker_limits_can_be_set():
-    env = {"VAULT_NEW_VAULTS_PER_DAY": "0", "VAULT_VERIFY_LIMIT": "5", "VAULT_VERIFY_WINDOW_HOURS": "720"}
+    env = {
+        "VAULT_NEW_VAULTS_PER_DAY": "0",
+        "VAULT_VERIFY_LIMIT": "5",
+        "VAULT_VERIFY_WINDOW_HOURS": "720",
+        "VAULT_DELETES_PER_SUBMITTER_HOUR": "2",
+        "VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY": "1",
+    }
     limits = load({"VAULT_ENVIRONMENT": "production", **DEPLOYED, **env}).limits
-    assert limits == Limits(new_vaults_per_day=0, verify_limit=5, verify_window_hours=720)
+    assert limits == Limits(
+        new_vaults_per_day=0,
+        verify_limit=5,
+        verify_window_hours=720,
+        deletes_per_submitter_hour=2,
+        non_enroller_deletes_per_submitter_day=1,
+    )
+
+
+def test_the_delete_rate_limit_defaults_are_d53s():
+    limits = load({"VAULT_ENVIRONMENT": "local"}).limits
+    assert (limits.deletes_per_submitter_hour, limits.non_enroller_deletes_per_submitter_day) == (10, 3)
 
 
 @pytest.mark.parametrize(
@@ -144,6 +161,8 @@ def test_the_worker_limits_can_be_set():
         ("VAULT_VERIFY_LIMIT", "20.5"),
         ("VAULT_VERIFY_WINDOW_HOURS", "721"),
         ("VAULT_VERIFY_WINDOW_HOURS", " 24"),
+        ("VAULT_DELETES_PER_SUBMITTER_HOUR", "0"),
+        ("VAULT_NON_ENROLLER_DELETES_PER_SUBMITTER_DAY", "0"),
     ],
 )
 def test_worker_limits_out_of_range_are_invalid(setting, value):

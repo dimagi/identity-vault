@@ -64,6 +64,15 @@ def test_unsafe_database_logging_fails_the_check(local_vault, captured_logs, mon
     assert check_results(captured_logs)["database_logging"] == "selfcheck.failed"
 
 
+def test_the_worker_grants_check_runs_only_when_asked(local_vault, captured_logs):
+    """As the tables' owner, the compose login fails it: only the worker's own login passes."""
+    call_command("vault_selfcheck", setup_local=True)
+    assert "worker_grants" not in check_results(captured_logs)
+    with pytest.raises(CommandError):
+        call_command("vault_selfcheck", worker=True)
+    assert check_results(captured_logs)["worker_grants"] == "selfcheck.failed"
+
+
 def test_setup_is_refused_outside_local(local_vault, settings):
     settings.VAULT = dataclasses.replace(settings.VAULT, environment="staging")
     with pytest.raises(CommandError) as raised:

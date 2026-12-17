@@ -69,6 +69,19 @@ def seed_vault(vector: dict, provider, now=None):
     return vault
 
 
+def create_log_bucket(settings):
+    """The vault log's bucket in moto, as `vault_selfcheck --setup-local` creates it; inside `mock_aws`."""
+    from identity_vault import aws
+
+    s3 = aws.client("s3")
+    s3.create_bucket(
+        Bucket=settings.VAULT.log_bucket,
+        CreateBucketConfiguration={"LocationConstraint": s3.meta.region_name},
+        ObjectLockEnabledForBucket=True,
+    )
+    return s3
+
+
 MESSAGE_ID = "6f1c1a5e-2c1f-4c6b-9a0e-3f0b8c6d7e21"
 
 
@@ -80,10 +93,10 @@ def at(text: str):
 
 def run_step(vector: dict, step: int, provider, *, limits=None) -> list[dict]:
     """Run one step of a scenario vector as a worker pass does, without SQS: deliver its inbox
-    message, if it has one; process every due command, then every due action; then expire what has
-    waited too long. Returns the messages queued for the outbox."""
+    message, if it has one, then do the pass's work on the database (`loop.process`). Returns the
+    messages queued for the outbox."""
     from identity_vault.core.models import OutgoingMessage
-    from identity_vault.worker import actions, commands, intake
+    from identity_vault.worker import intake, loop
     from identity_vault.worker.context import Context
 
     event = vector["steps"][step]
@@ -92,10 +105,7 @@ def run_step(vector: dict, step: int, provider, *, limits=None) -> list[dict]:
     ctx = Context(provider=provider, clock=lambda: when, **({"limits": limits} if limits else {}))
     if "deliver" in event:
         intake.ingest(body(event["deliver"]), message_id=MESSAGE_ID)
-    for process_next in (commands.process_next, actions.process_next):
-        while process_next(ctx):
-            pass
-    actions.expire_parked(ctx)
+    loop.process(ctx)
     return [json.loads(m.body) for m in OutgoingMessage.objects.exclude(pk__in=before).order_by("pk")]
 
 
@@ -131,3 +141,19 @@ def resealed(vector_id: str, step: int = 0, *, plaintext: bytes | None = None, *
     compact = envelope.seal(new_header, plaintext, _test_private_key().public_key())
     digest = envelope.envelope_sha256(compact)
     return {**message, "action_id": new_header["action_id"], "envelope": compact, "envelope_sha256": digest}
+
+
+def waiting_for_an_advisory_lock(timeout: float = 5) -> bool:
+    """Whether some session is waiting for an advisory lock, within `timeout` seconds."""
+    import time
+
+    from django.db import connection
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            if cursor.fetchone()[0]:
+                return True
+        time.sleep(0.05)
+    return False
