@@ -30,7 +30,7 @@ from identity_vault.worker.context import Context
 from identity_vault.worker.intake import InboxQueue
 from identity_vault.worker.loop import Worker
 from identity_vault.worker.results import FLAGGED_CODES
-from tests.builders import at, body, seed_vault
+from tests.builders import at, body, create_log_bucket, seed_vault
 
 pytestmark = pytest.mark.django_db
 
@@ -95,6 +95,7 @@ def sqs(settings):
         client = aws.client("sqs")
         for queue in (settings.VAULT.inbox_queue, settings.VAULT.inbox_dlq_queue, settings.VAULT.outbox_queue):
             client.create_queue(QueueName=queue)
+        create_log_bucket(settings)
         yield client
 
 

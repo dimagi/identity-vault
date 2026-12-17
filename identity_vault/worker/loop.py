@@ -1,4 +1,4 @@
-"""The worker's loop (04 V1c): `manage.py vault_worker` runs it.
+"""The worker's loop (04 V1c, V1d): `manage.py vault_worker` runs it.
 
 Each pass, in order:
 
@@ -8,11 +8,14 @@ Each pass, in order:
 3. does the pass's work on the database (`process`, the one list of steps the tests run too):
    - every due command, then every due action (D51: commands first);
    - answers the verifies parked too long;
-4. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`).
+4. sends what is waiting for the outbox, now that the pass's work has committed (`worker.sending`);
+5. copies the vault log's new events to its bucket (`worker.shipping`). Results don't wait for it
+   (D53), so a bucket outage never delays them.
 
 All the state is in the database, so a pass can stop anywhere: a stopped worker loses nothing, and
 another, or the next, carries on. `stop()` is checked between units of work, so a transaction in
-flight finishes first; the inbox's long poll, a drain batch or a send may run a few seconds more.
+flight finishes first; the inbox's long poll, a drain batch, a log copy or a send may run a few
+seconds more.
 
 A pass that fails, on a database outage say, or a receive SQS refuses, is logged, and the loop waits
 before the next, longer each time up to `MAX_PAUSE_SECONDS`, rather than crash or spin. A single
@@ -25,7 +28,7 @@ import threading
 from django.db import close_old_connections
 
 from identity_vault import logs
-from identity_vault.worker import actions, commands, drain, sending
+from identity_vault.worker import actions, commands, drain, sending, shipping
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import LONG_POLL_SECONDS, InboxQueue, receive
 
@@ -53,6 +56,7 @@ class Worker:
         drain.run_requested(self.ctx, self.dlq, self._stopping)
         process(self.ctx, self._stopping)
         sending.flush(self.ctx.outbox, stopping=self._stopping)
+        shipping.ship(self.ctx.log_bucket, stopping=self._stopping)
         return not received.failed
 
     def run_forever(self) -> None:

@@ -9,8 +9,9 @@ What is fixed here is the shape every later unit relies on:
 - an `Entry` is one enrolment, or a pre-tombstone, keyed by the full vault key (D32). Its template set
   is encrypted under its own data key, and its row carries that key wrapped by the at-rest key (05 §5);
 - a `LogEvent` is the vault log (R8): append-only, holding no biometric data. It is written in the
-  same transaction as the change it records, and V1d ships each row to the object-locked bucket and
-  sets `shipped_at`, so a log write can never be lost while its change commits (08 §8);
+  same transaction as the change it records, and the worker copies each row to the log's bucket and
+  sets `shipped_at` (`worker.shipping`), so a log write can never be lost while its change commits
+  (08 §8);
 - the action worker's tables (V1c): the inbox (`InboxAction`, `InboxCommand`), where each message
   PersonalID sends is kept by its ID and processed once (D47); the flag notices PersonalID forwards
   (`FlagNotice`); each vault's Applications and their ID schemes (`Application`); and the models a

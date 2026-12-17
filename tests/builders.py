@@ -69,6 +69,19 @@ def seed_vault(vector: dict, provider, now=None):
     return vault
 
 
+def create_log_bucket(settings):
+    """The vault log's bucket in moto, as `vault_selfcheck --setup-local` creates it; inside `mock_aws`."""
+    from identity_vault import aws
+
+    s3 = aws.client("s3")
+    s3.create_bucket(
+        Bucket=settings.VAULT.log_bucket,
+        CreateBucketConfiguration={"LocationConstraint": s3.meta.region_name},
+        ObjectLockEnabledForBucket=True,
+    )
+    return s3
+
+
 MESSAGE_ID = "6f1c1a5e-2c1f-4c6b-9a0e-3f0b8c6d7e21"
 
 

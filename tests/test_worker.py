@@ -10,14 +10,14 @@ from django.db import OperationalError
 from moto import mock_aws
 
 from identity_vault import aws
-from identity_vault.core.models import InboxAction, OutgoingMessage
+from identity_vault.core.models import InboxAction, LogEvent, OutgoingMessage
 from identity_vault.keys.local import LocalKeyProvider
 from identity_vault.outbox import Outbox
 from identity_vault.worker import actions, attempts, intake, loop
 from identity_vault.worker.context import Context
 from identity_vault.worker.intake import InboxQueue
 from identity_vault.worker.loop import Worker
-from tests.builders import at, body, command, scenario, seed_vault
+from tests.builders import at, body, command, create_log_bucket, scenario, seed_vault
 
 pytestmark = pytest.mark.django_db
 
@@ -36,6 +36,7 @@ def queues(settings):
                 ("outbox", settings.VAULT.outbox_queue),
             )
         }
+        create_log_bucket(settings)
         yield sqs, urls
 
 
@@ -75,6 +76,28 @@ def test_a_pass_processes_commands_before_actions_and_sends_the_results(queues, 
     worker(queues, provider, at(vector["steps"][0]["at"])).run_once()
     assert [m["type"] for m in sent(queues)] == ["command_result", "action_result"]
     assert not OutgoingMessage.objects.exists()
+
+
+def test_a_pass_copies_the_vault_log_to_its_bucket(queues, vault, settings):
+    sqs, urls = queues
+    vector, provider = vault
+    sqs.send_message(QueueUrl=urls["inbox"], MessageBody=body(vector["steps"][0]["deliver"]))
+    worker(queues, provider, at(vector["steps"][0]["at"])).run_once()
+    assert LogEvent.objects.filter(shipped_at__isnull=True).count() == 0
+    listed = aws.client("s3").list_objects_v2(Bucket=settings.VAULT.log_bucket)
+    assert listed["KeyCount"] == LogEvent.objects.count() > 0
+
+
+def test_results_dont_wait_for_the_log_bucket(queues, vault, settings):
+    """D53: a bucket that can't be reached holds back the log's copy, not PersonalID's results."""
+    sqs, urls = queues
+    vector, provider = vault
+    s3 = aws.client("s3")
+    s3.delete_bucket(Bucket=settings.VAULT.log_bucket)
+    sqs.send_message(QueueUrl=urls["inbox"], MessageBody=body(vector["steps"][0]["deliver"]))
+    worker(queues, provider, at(vector["steps"][0]["at"])).run_once()
+    assert [m["type"] for m in sent(queues)] == ["action_result"]
+    assert LogEvent.objects.filter(shipped_at__isnull=True).exists()
 
 
 def test_a_worker_killed_after_the_inbox_write_loses_nothing(queues, vault, monkeypatch):
