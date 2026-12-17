@@ -17,10 +17,13 @@ from django.conf import settings
 _TIMEOUTS = {"connect_timeout": 2, "read_timeout": 5, "retries": {"max_attempts": 2}}
 
 
-def client(service: str):
+def client(service: str, *, read_timeout: int | None = None):
+    """A client for `service`. `read_timeout` lengthens the wait for a reply, for a call that waits on
+    purpose, such as an SQS long poll."""
     vault = settings.VAULT
+    timeouts = {**_TIMEOUTS, **({"read_timeout": read_timeout} if read_timeout is not None else {})}
     return boto3.client(
         service,
         endpoint_url=vault.aws_endpoint_url if vault.is_local else None,
-        config=Config(ignore_configured_endpoint_urls=not vault.is_local, **_TIMEOUTS),
+        config=Config(ignore_configured_endpoint_urls=not vault.is_local, **timeouts),
     )
