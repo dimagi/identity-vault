@@ -14,7 +14,9 @@ What is fixed here is the shape every later unit relies on:
 - the action worker's tables (V1c): the inbox (`InboxAction`, `InboxCommand`), where each message
   PersonalID sends is kept by its ID and processed once (D47); the flag notices PersonalID forwards
   (`FlagNotice`); each vault's Applications and their ID schemes (`Application`); and the models a
-  vault scores with (`RegisteredModel`, written by V2's `register_model`).
+  vault scores with (`RegisteredModel`, written by V2's `register_model`);
+- an `OutgoingMessage` is a message for PersonalID, written in the same transaction as the change it
+  reports and deleted once the outbox has taken it, so a result is never lost to a failed send.
 
 Invariants are database constraints, not Django validators: formats come from `ids.py`, and choices
 are checked in the database too, so a value the code doesn't know can't slip past the constraints
@@ -701,3 +703,28 @@ class FlagNotice(models.Model):
 
     def __str__(self) -> str:
         return str(self.flag_id)
+
+
+class OutgoingType(models.TextChoices):
+    ACTION_RESULT = "action_result"
+    COMMAND_RESULT = "command_result"
+    TRANSPORT_KEY_PUBLISHED = "transport_key_published"
+
+
+class OutgoingMessage(models.Model):
+    """A message for the outbox (07 §6.3), as the compact JSON it is sent as. It is written in the
+    transaction that makes the change it reports, so it exists exactly when that change commits, and
+    deleted once the outbox has taken it (`worker.sending`)."""
+
+    Type = OutgoingType
+
+    message_type = models.CharField(max_length=32, choices=OutgoingType.choices)
+    body = models.TextField()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="outgoing_message_type_known", condition=_one_of("message_type", OutgoingType)
+            ),
+        ]

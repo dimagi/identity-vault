@@ -1,24 +1,29 @@
 """What the vault sends PersonalID on the outbox (07 §6.3): the messages and the queue.
 
 Every message is compact JSON with the inbox's wrapper, `{"ver": 1, "type": …}`, and holds no
-metadata or biometric data (D30). Delivery is at least once:
-- a message is sent after the change it reports has committed;
-- the work that caused it is retried if the send fails, which sends it again.
+metadata or biometric data (D30). Each builder checks its message with identity-protocols'
+`check_message("outbox", …)`, PersonalID's own check, so the vault never sends one PersonalID would
+leave unapplied.
 
-PersonalID applies each message once, by its ID (07 §6.4); for `transport_key_published`, by `kid`.
+Delivery is at least once, and only after the change a message reports has committed. The action
+worker writes each message in the transaction that makes the change, and sends it after the commit,
+until the outbox takes it (`worker.sending`). PersonalID applies each message once, by its ID
+(07 §6.4); for `transport_key_published`, by `kid`.
 
 This module builds and sends messages and knows nothing of the vault's records: the code that does
-the work decides what to send (`core.vault_keys.publish_transport_key` for a transport key). V1b
-sends `transport_key_published`; the action worker (V1c) adds `command_result` and `action_result`.
+the work decides what to send.
 """
 
 import base64
 import json
 import logging
+import re
 from datetime import UTC, datetime
 
 from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
+from identity_protocols import messages
+from identity_protocols.errors import ProtocolError
 
 from identity_vault import aws, ids, logs
 
@@ -37,7 +42,7 @@ class InvalidMessage(ValueError):
 
 
 class OutboxUnavailable(Exception):
-    """The outbox couldn't be reached or refused the message; the work that sends it is retried.
+    """The outbox couldn't be reached or refused the message; it waits for the next flush.
     `code` is SQS's error code, or `connection`; never its message, which names the queue."""
 
     def __init__(self, code: str):
@@ -52,8 +57,32 @@ def timestamp(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+_TIMESTAMP = re.compile(
+    r"(?P<base>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.(?P<fraction>[0-9]{1,9}))?Z"
+)
+
+
+def parse_timestamp(text: str) -> datetime:
+    """A timestamp as 07 sends them: UTC, ending in `Z`, with 0 to 9 fractional digits. Kept to the
+    microsecond, as PostgreSQL does."""
+    match = _TIMESTAMP.fullmatch(text) if isinstance(text, str) else None
+    if match is None:
+        raise ValueError("invalid timestamp")
+    microseconds = int((match["fraction"] or "")[:6].ljust(6, "0"))
+    return datetime.fromisoformat(match["base"] + "+00:00").replace(microsecond=microseconds)
+
+
 def base64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def check(message: dict) -> dict:
+    """The message, if PersonalID would accept it (identity-protocols' outbox schemas and rules)."""
+    try:
+        messages.check_message("outbox", message)
+    except ProtocolError:
+        raise InvalidMessage() from None
+    return message
 
 
 def transport_key_published(
@@ -64,17 +93,42 @@ def transport_key_published(
     reserved, and null until keys are signed (D46)."""
     if not ids.matches(ids.UUID4, command_id) or not isinstance(public_key, bytes) or not public_key:
         raise InvalidMessage()
-    return {
-        "ver": VERSION,
-        "type": "transport_key_published",
-        "vault_id": vault_id,
-        "kid": kid,
-        "alg": TRANSPORT_KEY_ALG,
-        "public_key": base64url(public_key),
-        "signature": None,
-        "published_at": timestamp(published_at),
-        "command_id": command_id,
-    }
+    return check(
+        {
+            "ver": VERSION,
+            "type": "transport_key_published",
+            "vault_id": vault_id,
+            "kid": kid,
+            "alg": TRANSPORT_KEY_ALG,
+            "public_key": base64url(public_key),
+            "signature": None,
+            "published_at": timestamp(published_at),
+            "command_id": command_id,
+        }
+    )
+
+
+def action_result(action_id: str, result: dict) -> dict:
+    """07 §6.3's `action_result`: the action's result object (05 §6), unchanged."""
+    return check({"ver": VERSION, "type": "action_result", "action_id": action_id, "result": result})
+
+
+def command_result(
+    command_id: str, command: str, status: str, code: str | None, processed_at: datetime, result: dict | None
+) -> dict:
+    """07 §6.3's `command_result`: `ok` with the command's result, `rejected` with a code, or `error`."""
+    return check(
+        {
+            "ver": VERSION,
+            "type": "command_result",
+            "command_id": command_id,
+            "command": command,
+            "status": status,
+            "code": code,
+            "processed_at": timestamp(processed_at),
+            "result": result,
+        }
+    )
 
 
 class Outbox:
@@ -88,7 +142,9 @@ class Outbox:
     def send(self, message: dict) -> None:
         if message.get("ver") != VERSION or not isinstance(message.get("type"), str):
             raise InvalidMessage()
-        ids_logged = {field: message[field] for field in ("vault_id", "kid", "command_id") if field in message}
+        ids_logged = logs.checked(
+            **{f: message[f] for f in ("vault_id", "kid", "command_id", "action_id") if f in message}
+        )
         try:
             self._sqs.send_message(QueueUrl=self._queue_url(), MessageBody=encode(message))
         except ClientError as error:
