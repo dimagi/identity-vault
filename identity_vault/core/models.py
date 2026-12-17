@@ -1,5 +1,5 @@
-"""The vault's data model, as V1a started it and V1b and V1c extended it. Later units extend it
-further: the delete rate limit's hold state (V1d), and writing the registered models (V2).
+"""The vault's data model, as V1a started it and V1b, V1c and V1d extended it. V2 extends it further,
+writing the registered models.
 
 What is fixed here is the shape every later unit relies on:
 
@@ -15,6 +15,8 @@ What is fixed here is the shape every later unit relies on:
   PersonalID sends is kept by its ID and processed once (D47); the flag notices PersonalID forwards
   (`FlagNotice`); each vault's Applications and their ID schemes (`Application`); and the models a
   vault scores with (`RegisteredModel`, written by V2's `register_model`);
+- a `Deletion` is one delete that took effect, from a device or an admin (V1d): what the delete rate
+  limit counts, where a held delete waits for an operator, and what an undo names;
 - an `OutgoingMessage` is a message for PersonalID, written in the same transaction as the change it
   reports and deleted once the outbox has taken it, so a result is never lost to a failed send;
 - an `OperatorDecision` is something an operator asked the worker to do, such as drain the inbox's
@@ -183,7 +185,9 @@ class Entry(models.Model):
 
     - `active`: an enrolment with its encrypted template set.
     - `withdrawn`: deleted. It left matching at once; its key material is purged once `purge_after`
-      passes (72 hours, D36), and `purged_at` records that. It keeps its enrolment's metadata.
+      passes, 72 hours after its earliest standing delete that isn't held (D36), and `purged_at`
+      records that. It keeps its enrolment's metadata. An entry whose only standing deletes are held
+      by the delete rate limit has no `purge_after` (`worker.deletes`).
     - `pre_tombstone`: a delete that arrived before its enrolment (D33). It has no key material and
       no enrolment, and a later enrolment for the key is discarded.
     """
@@ -228,6 +232,8 @@ class Entry(models.Model):
     # A pre-tombstone's delete: when it was processed, and its action ID if a device sent it.
     deleted_at = models.DateTimeField(null=True, blank=True)
     delete_action_id = models.CharField(max_length=64, null=True, blank=True)
+    # When a pre-tombstone discarded an enrolment for its key, which an undo can't bring back (V1d).
+    discarded_enrolment_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -257,22 +263,24 @@ class Entry(models.Model):
                 condition=~Q(status=EntryStatus.ACTIVE)
                 | (
                     _none_null("case_id", *_ENROLMENT_FIELDS, *_KEY_MATERIAL)
-                    & _all_null(*_WITHDRAWAL_FIELDS, "deleted_at", "delete_action_id")
+                    & _all_null(*_WITHDRAWAL_FIELDS, "deleted_at", "delete_action_id", "discarded_enrolment_at")
                 ),
             ),
             models.CheckConstraint(
                 name="entry_withdrawn_shape",
                 condition=~Q(status=EntryStatus.WITHDRAWN)
-                | _none_null("case_id", *_ENROLMENT_FIELDS, "withdrawn_at", "purge_after"),
+                | (_none_null("case_id", *_ENROLMENT_FIELDS, "withdrawn_at") & Q(discarded_enrolment_at__isnull=True)),
             ),
             models.CheckConstraint(
                 name="entry_pre_tombstone_shape",
                 condition=~Q(status=EntryStatus.PRE_TOMBSTONE)
                 | (_all_null(*_ENROLMENT_FIELDS, *_KEY_MATERIAL, *_WITHDRAWAL_FIELDS) & _none_null("deleted_at")),
             ),
+            # A held delete has no purge time, so it can't have been purged.
             models.CheckConstraint(
                 name="entry_purged_shape",
-                condition=Q(purged_at__isnull=True) | (Q(status=EntryStatus.WITHDRAWN) & _all_null(*_KEY_MATERIAL)),
+                condition=Q(purged_at__isnull=True)
+                | (Q(status=EntryStatus.WITHDRAWN) & _all_null(*_KEY_MATERIAL) & _none_null("purge_after")),
             ),
         ]
         indexes = [models.Index(fields=["status", "purge_after"], name="entry_purge_due")]
@@ -471,6 +479,7 @@ class RegisteredModel(models.Model):
 class InboxState(models.TextChoices):
     RECEIVED = "received"  # waiting to be processed, or to be retried
     PARKED = "parked"  # a verify waiting for its enrolment or its model (D33)
+    HELD = "held"  # a device delete over the delete rate limit, waiting for an operator (D36, D53)
     FINAL = "final"  # answered: its result is kept, its envelope gone
 
 
@@ -589,6 +598,11 @@ class InboxAction(models.Model):
                 condition=(Q(state=InboxState.PARKED) & _none_null("waiting_for", "vault", "vault_key"))
                 | (~Q(state=InboxState.PARKED) & Q(waiting_for__isnull=True)),
             ),
+            models.CheckConstraint(
+                name="inbox_action_held_shape",
+                condition=~Q(state=InboxState.HELD)
+                | (Q(action_type=ActionType.DELETE) & _none_null("vault", "vault_key", "application_id")),
+            ),
             *_final_shape("inbox_action"),
         ]
         indexes = [
@@ -603,6 +617,7 @@ class InboxAction(models.Model):
                 name="inbox_action_parked_key",
             ),
             models.Index(fields=["received_at"], condition=Q(state=InboxState.PARKED), name="inbox_action_parked_age"),
+            models.Index(fields=["vault", "vault_key"], condition=Q(state=InboxState.HELD), name="inbox_action_held"),
             # A vault key's scored verifies, which the verify limit counts (D51).
             models.Index(
                 fields=["vault", "vault_key", "processed_at"],
@@ -709,10 +724,132 @@ class FlagNotice(models.Model):
         return str(self.flag_id)
 
 
+class DeleteSource(models.TextChoices):
+    DEVICE = "device"  # a delete action
+    ADMIN = "admin"  # a `delete_entry` command (D47)
+
+
+class DeleteReason(models.TextChoices):
+    # identity-protocols' delete reasons (05 §3.3; 07 §5).
+    CONSENT_WITHDRAWN = "consent_withdrawn"
+    DUPLICATE_ENROLMENT = "duplicate_enrolment"
+    ERROR = "error"
+    OTHER = "other"
+
+
+class DeletionQuerySet(models.QuerySet):
+    def standing(self):
+        """Deletes not undone: an entry stays withdrawn while any of its deletes stands."""
+        return self.filter(undone_at__isnull=True)
+
+    def held(self):
+        """Deletes held by the delete rate limit, waiting for an operator."""
+        return self.standing().filter(held_at__isnull=False, released_at__isnull=True)
+
+
+class Deletion(models.Model):
+    """One delete that took effect: a device's delete action, or an admin's `delete_entry` command
+    (D47), which withdrew an entry or pre-tombstoned its key (04 V1d).
+
+    It is the delete's own record, beside the entry's state, and outlives an undo:
+    - the delete rate limit counts a submitter's device deletes here, undone ones included (D53);
+    - a held delete waits here (`held_at`), its entry already out of matching, until an operator
+      releases it (`released_at`) or undoes it;
+    - an undo marks the delete it undid (`undone_at`), and `entry_reinstated` names that delete to
+      PersonalID by its action or command ID (`ref`).
+
+    Every delete that reaches a key is recorded, a second one too: an entry stays withdrawn while any
+    of its deletes stands (D53). `pre_tombstoned` says the key had no enrolment when the delete took
+    effect. Times are the worker's clock.
+    """
+
+    Source = DeleteSource
+    Reason = DeleteReason
+
+    vault = models.ForeignKey(Vault, on_delete=models.PROTECT, related_name="deletions")
+    vault_key = models.CharField(max_length=64)
+    source = models.CharField(max_length=8, choices=DeleteSource.choices)
+    action_id = models.CharField(max_length=64, unique=True, null=True, blank=True)  # a device delete's
+    command_id = models.UUIDField(unique=True, null=True, blank=True)  # an admin delete's
+    submitter_uaid = models.CharField(max_length=10, null=True, blank=True)  # a device delete's
+    # Whether the submitter enrolled the entry. None for an admin delete, and for a pre-tombstone,
+    # whose enroller isn't known yet.
+    by_enroller = models.BooleanField(null=True)
+    pre_tombstoned = models.BooleanField()
+    case_id = models.CharField(max_length=64, null=True, blank=True)
+    reason = models.CharField(max_length=32, choices=DeleteReason.choices)
+    deleted_at = models.DateTimeField()
+    held_at = models.DateTimeField(null=True, blank=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+    undone_at = models.DateTimeField(null=True, blank=True)
+
+    objects = DeletionQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                name="deletion_formats",
+                condition=_format("vault_key", ids.COMPOSITE_ID, nullable=False)
+                & _format("action_id", ids.COMPOSITE_ID)
+                & _format("submitter_uaid", ids.UAID)
+                & _format("case_id", ids.CASE_ID),
+            ),
+            models.CheckConstraint(
+                name="deletion_choices_known",
+                condition=_one_of("source", DeleteSource) & _one_of("reason", DeleteReason),
+            ),
+            # A device delete names its action and submitter; an admin delete its command, and it is
+            # never held (D47).
+            models.CheckConstraint(
+                name="deletion_source_shape",
+                condition=(
+                    Q(source=DeleteSource.DEVICE)
+                    & _none_null("action_id", "submitter_uaid")
+                    & Q(command_id__isnull=True)
+                )
+                | (
+                    Q(source=DeleteSource.ADMIN)
+                    & Q(command_id__isnull=False)
+                    & _all_null("action_id", "submitter_uaid", "by_enroller", "held_at")
+                ),
+            ),
+            models.CheckConstraint(
+                name="deletion_enroller_known",
+                condition=~Q(pre_tombstoned=True) | Q(by_enroller__isnull=True),
+            ),
+            models.CheckConstraint(
+                name="deletion_released_once_held",
+                condition=Q(released_at__isnull=True) | Q(held_at__isnull=False),
+            ),
+        ]
+        indexes = [
+            # The delete rate limit's counts (D53).
+            models.Index(
+                fields=["vault", "submitter_uaid", "deleted_at"],
+                condition=Q(source=DeleteSource.DEVICE),
+                name="deletion_by_submitter",
+            ),
+            models.Index(fields=["vault", "vault_key"], condition=Q(undone_at__isnull=True), name="deletion_standing"),
+        ]
+
+    @property
+    def ref(self) -> str:
+        """The delete's own ID, as PersonalID knows it: its action ID, or its command's ID."""
+        return self.action_id or str(self.command_id)
+
+    @property
+    def is_held(self) -> bool:
+        return self.held_at is not None and self.released_at is None and self.undone_at is None
+
+    def __str__(self) -> str:
+        return self.ref
+
+
 class OutgoingType(models.TextChoices):
     ACTION_RESULT = "action_result"
     COMMAND_RESULT = "command_result"
     TRANSPORT_KEY_PUBLISHED = "transport_key_published"
+    ENTRY_REINSTATED = "entry_reinstated"
 
 
 class OutgoingMessage(models.Model):
