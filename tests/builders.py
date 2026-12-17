@@ -80,7 +80,8 @@ def at(text: str):
 
 def run_step(vector: dict, step: int, provider, *, limits=None) -> list[dict]:
     """Run one step of a scenario vector as a worker pass does, without SQS: deliver its inbox
-    message, then process every due action. Returns the messages queued for the outbox."""
+    message, if it has one; process every due action; then expire what has waited too long. Returns
+    the messages queued for the outbox."""
     from identity_vault.core.models import OutgoingMessage
     from identity_vault.worker import actions, intake
     from identity_vault.worker.context import Context
@@ -93,6 +94,7 @@ def run_step(vector: dict, step: int, provider, *, limits=None) -> list[dict]:
         intake.ingest(body(event["deliver"]), message_id=MESSAGE_ID)
     while actions.process_next(ctx):
         pass
+    actions.expire_parked(ctx)
     return [json.loads(m.body) for m in OutgoingMessage.objects.exclude(pk__in=before).order_by("pk")]
 
 
