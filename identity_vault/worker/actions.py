@@ -48,7 +48,7 @@ from identity_protocols import ids as protocol_ids
 from identity_protocols.actions import ActionType
 from identity_protocols.errors import Code, ProtocolError
 
-from identity_vault import logs, outbox
+from identity_vault import logs
 from identity_vault.core.models import (
     Application,
     Entry,
@@ -64,14 +64,12 @@ from identity_vault.core.vault_keys import current_key
 from identity_vault.keys import DecryptFailed, KeyProvider
 from identity_vault.keys.entries import SealedTemplates, open_templates, seal_templates
 from identity_vault.matching import MatcherRefused
-from identity_vault.worker import attempts, codes, locks, results, sending
+from identity_vault.worker import answers, attempts, codes, locks, results
 from identity_vault.worker.context import Context
 from identity_vault.worker.results import Final
 
 log = logging.getLogger("identity_vault.actions")
-logs.register_events(
-    "action.processed", "action.rejected", "action.failed", "action.retry", "action.parked", "expiry.done"
-)
+logs.register_events("action.failed", "action.retry", "action.parked", "expiry.done")
 
 PARK_DAYS = resources.limits()["park_days"]
 # What an enrolment's record keeps when sealed (05 §3.1): anything else in it is discarded.
@@ -134,10 +132,12 @@ def _settle(row: InboxAction, ctx: Context, now: datetime) -> None:
         failure = attempts.classify(error, row, now)
         row.refresh_from_db()  # the savepoint rolled back; the object may hold the failed attempt's state
         if failure.retry:
-            log.warning("action.retry", extra=_ids(row, error_code=failure.code, attempt=row.attempts), exc_info=error)
+            log.warning(
+                "action.retry", extra=answers.ids(row, error_code=failure.code, attempt=row.attempts), exc_info=error
+            )
             _retry(row, failure.code, now)
         else:
-            log.error("action.failed", extra=_ids(row, error_code=failure.code), exc_info=error)
+            log.error("action.failed", extra=answers.ids(row, error_code=failure.code), exc_info=error)
             row.last_error_code = failure.code
             row.action_type, row.vault_key = results.header_echo(row.envelope)
             _answer(row, Outcome(results.failed()), ctx, now)
@@ -326,38 +326,25 @@ def _answer(row: InboxAction, outcome: Outcome, ctx: Context, now: datetime) -> 
     if isinstance(outcome.answer, Park):
         _park(row, outcome.answer)
         return
-    finalize(row, outcome.answer, now)
+    answers.finalize(row, outcome.answer, now)
     if outcome.then is Then.SCORE_PARKED:
         _score_parked(row, ctx, now)
     elif outcome.then is Then.DISCARD_PARKED:
-        for parked in _parked(row.vault, row.vault_key):
-            finalize(parked, results.rejected(codes.ENTRY_WITHDRAWN), now)
+        answers.discard_parked(row.vault, row.vault_key, now)
 
 
 def _score_parked(enrolment: InboxAction, ctx: Context, now: datetime) -> None:
     """An enrolment's parked verifies, oldest first by PersonalID's `received_at` (05 §7.3), each
     settled on its own: one that fails doesn't undo the enrolment."""
     expired_before = now - timedelta(days=PARK_DAYS)
-    for parked in _parked(enrolment.vault, enrolment.vault_key, WaitingFor.ENROLMENT):
+    for parked in answers.parked(enrolment.vault, enrolment.vault_key, WaitingFor.ENROLMENT):
         if parked.received_at <= expired_before:
-            finalize(parked, results.rejected(codes.ENROLMENT_NOT_RECEIVED), now)
+            answers.finalize(parked, results.rejected(codes.ENROLMENT_NOT_RECEIVED), now)
             continue
         # Its retries count from here, not from when it parked.
         parked.first_attempt_at = now
         parked.save(update_fields=["first_attempt_at"])
         _settle(parked, ctx, now)
-
-
-def _parked(vault: Vault, vault_key: str, waiting_for: str | None = None):
-    """The key's parked verifies, oldest first, each locked as it is reached, so only one envelope is
-    in memory at a time. The caller holds the vault key's lock."""
-    rows = InboxAction.objects.filter(state=InboxState.PARKED, vault=vault, vault_key=vault_key)
-    if waiting_for is not None:
-        rows = rows.filter(waiting_for=waiting_for)
-    for pk in list(rows.order_by("received_at", "pk").values_list("pk", flat=True)):
-        row = InboxAction.objects.select_for_update().filter(pk=pk, state=InboxState.PARKED).first()
-        if row is not None:
-            yield row
 
 
 def expire_parked(ctx: Context, batch: int = 100) -> int:
@@ -376,7 +363,7 @@ def expire_parked(ctx: Context, batch: int = 100) -> int:
                 continue  # resolved meanwhile
             waited_for_enrolment = row.waiting_for == WaitingFor.ENROLMENT
             code = codes.ENROLMENT_NOT_RECEIVED if waited_for_enrolment else codes.MODEL_NOT_REGISTERED
-            finalize(row, results.rejected(code), now)
+            answers.finalize(row, results.rejected(code), now)
             expired += 1
     if expired:
         log.info("expiry.done", extra={"count": expired})
@@ -396,40 +383,10 @@ def _unwrap_with(provider: KeyProvider) -> envelope.Unwrap:
     return unwrap
 
 
-def finalize(row: InboxAction, final: Final, now: datetime) -> None:
-    """Answer the action: keep its result, drop its envelope, log it, and queue the result.
-
-    The vault log names the action by its envelope's digest, and by its action ID and vault key only
-    once they have passed the ID loop (the row then names its Application), since the log can't be
-    deleted."""
-    result = results.result_object(row.action_id, row.action_type, row.vault_key, final, now)
-    row.state = InboxState.FINAL
-    row.waiting_for = None
-    row.envelope = None
-    row.status, row.code, row.result, row.processed_at = final.status, final.code, result, now
-    row.save()
-    ids_passed = row.application_id is not None
-    LogEvent.objects.create(
-        vault=row.vault,
-        kind=LogEvent.Kind.ACTION,
-        action_type=row.action_type,
-        actor_kind=LogEvent.ActorKind.UAID,
-        actor_ref=row.submitter_uaid,
-        action_id=row.action_id if ids_passed else None,
-        vault_key=row.vault_key if ids_passed else None,
-        envelope_sha256=row.envelope_sha256,
-        case_id=row.case_id,
-        code=final.code,
-    )
-    sending.queue(outbox.action_result(row.action_id, result))
-    status = {"status": final.status, **({"code": final.code} if final.code else {})}
-    log.info("action.rejected" if final.code else "action.processed", extra=_ids(row, **status))
-
-
 def _park(row: InboxAction, park: Park) -> None:
     row.state, row.waiting_for = InboxState.PARKED, park.waiting_for
     row.save()
-    log.info("action.parked", extra=_ids(row, status=park.waiting_for))
+    log.info("action.parked", extra=answers.ids(row, status=park.waiting_for))
 
 
 def _retry(row: InboxAction, code: str, now: datetime) -> None:
@@ -439,11 +396,3 @@ def _retry(row: InboxAction, code: str, now: datetime) -> None:
         row.state, row.waiting_for = InboxState.RECEIVED, None
         row.next_attempt_at = now + attempts.backoff(row.attempts + 1)
     row.save(update_fields=["last_error_code", "state", "waiting_for", "next_attempt_at"])
-
-
-def _ids(row: InboxAction, **extra) -> dict:
-    vault_id = row.vault.vault_id if row.vault_id else None
-    return {
-        **logs.checked(action_id=row.action_id, type=row.action_type, vault_id=vault_id),
-        **logs.checked(**extra),
-    }
