@@ -1,0 +1,127 @@
+"""The database logins' grants (`core.grants`; 04 I1a; 08 §5.1): the worker's pass and the operator's
+command each run under them, and neither can do what it mustn't. Each role is created inside the
+test's transaction, so it is rolled back with it."""
+
+from contextlib import contextmanager
+from datetime import timedelta
+
+import pytest
+from django.core.management import call_command
+from django.db import ProgrammingError, connection, transaction
+from moto import mock_aws
+
+from identity_vault import aws
+from identity_vault.core import grants
+from identity_vault.core.models import DecisionRun, Entry, LogEvent, OperatorDecision
+from identity_vault.keys.local import LocalKeyProvider
+from identity_vault.outbox import Outbox
+from identity_vault.worker import drain
+from identity_vault.worker.context import Context
+from identity_vault.worker.intake import InboxQueue
+from identity_vault.worker.loop import Worker
+from tests.builders import at, body, create_log_bucket, scenario, seed_vault
+
+pytestmark = pytest.mark.django_db
+
+WORKER_ROLE = "vault_test_worker"
+OPERATOR_ROLE = "vault_test_operator"
+
+
+@contextmanager
+def as_login(table_grants: dict, role: str):
+    with connection.cursor() as cursor:
+        cursor.execute(f"CREATE ROLE {role}")
+        for statement in grants.statements(table_grants, role):
+            cursor.execute(statement)
+        cursor.execute(f"SET ROLE {role}")
+    try:
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("RESET ROLE")
+
+
+def refused(sql: str, params=()) -> None:
+    with pytest.raises(ProgrammingError) as raised, transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute(sql, params)
+    assert "permission denied" in str(raised.value)
+
+
+@pytest.fixture
+def aws_world(settings):
+    with mock_aws():
+        sqs = aws.client("sqs")
+        for queue in (settings.VAULT.inbox_queue, settings.VAULT.inbox_dlq_queue, settings.VAULT.outbox_queue):
+            sqs.create_queue(QueueName=queue)
+        create_log_bucket(settings)
+        yield sqs
+
+
+def test_every_table_has_the_workers_grants():
+    """A new table can't be left out: the worker's whole pass would fail on it in staging."""
+    tables = {t for t in connection.introspection.table_names() if t.startswith("core_")}
+    assert tables == {t for t in grants.WORKER if t.startswith("core_")}
+
+
+def test_a_workers_passes_run_under_its_grants(aws_world, settings, tmp_path, monkeypatch):
+    """Commands, enrolment, a delete, a drain decision, the purge, the log copy and the outbox flush."""
+    monkeypatch.setattr(drain, "WAIT_SECONDS", 0)  # moto's empty receive needn't wait
+    sqs = aws_world
+    vector = scenario("vault-verify-after-delete")
+    provider = LocalKeyProvider(tmp_path / "keys")
+    seed_vault(vector, provider)
+    OperatorDecision.objects.create(kind="drain_inbox_dlq", requested_by="ops-person")
+    inbox = sqs.get_queue_url(QueueName=settings.VAULT.inbox_queue)["QueueUrl"]
+    for step in vector["steps"]:
+        sqs.send_message(QueueUrl=inbox, MessageBody=body(step["deliver"]))
+    now = at(vector["steps"][-1]["at"])
+
+    def worker() -> Worker:
+        ctx = Context(provider=provider, outbox=Outbox(sqs), clock=lambda: now)
+        return Worker(ctx, inbox=InboxQueue(sqs), dlq=InboxQueue(sqs, dead_letter=True))
+
+    with as_login(grants.WORKER, WORKER_ROLE):
+        assert worker().run_once()
+        now += timedelta(hours=73)
+        assert worker().run_once()
+    assert Entry.objects.get().purged_at is not None
+    assert DecisionRun.objects.count() == 1
+    assert not LogEvent.objects.filter(shipped_at__isnull=True).exists()
+
+
+def test_the_worker_cant_write_decisions_or_change_the_log(vault_with_a_log_event):
+    decision = OperatorDecision.objects.create(kind="drain_inbox_dlq", requested_by="ops-person")
+    with as_login(grants.WORKER, WORKER_ROLE):
+        refused(
+            "INSERT INTO core_operatordecision (decision_id, kind, requested_by) VALUES (gen_random_uuid(), %s, %s)",
+            ["drain_inbox_dlq", "worker"],
+        )
+        refused("UPDATE core_operatordecision SET requested_by = %s WHERE id = %s", ["worker", decision.pk])
+        refused("DELETE FROM core_operatordecision WHERE id = %s", [decision.pk])
+        refused("UPDATE core_logevent SET reason = %s", ["forged"])
+        refused("DELETE FROM core_logevent")
+
+
+def test_the_operators_drain_request_runs_under_its_grants(aws_world):
+    with as_login(grants.OPERATOR, OPERATOR_ROLE):
+        call_command("vault_request_drain")
+    assert OperatorDecision.objects.get().kind == "drain_inbox_dlq"
+    assert LogEvent.objects.get().kind == LogEvent.Kind.DRAIN
+
+
+def test_the_operator_reads_and_changes_nothing_else(vault_with_a_log_event):
+    with as_login(grants.OPERATOR, OPERATOR_ROLE):
+        refused("SELECT vault_key FROM core_entry")
+        refused("UPDATE core_entry SET status = 'active'")
+        refused("SELECT kind, actor_ref FROM core_logevent")
+        refused("SELECT kind FROM core_operatordecision")
+        refused("INSERT INTO core_outgoingmessage (message_type, body, created_at) VALUES ('x', 'y', now())")
+
+
+@pytest.fixture
+def vault_with_a_log_event():
+    from identity_vault.core.models import Vault
+
+    vault = Vault.objects.create(vault_id="vlt_" + "c" * 26)
+    LogEvent.objects.create(vault=vault, kind=LogEvent.Kind.PURGE, actor_kind="system", actor_ref="system")
+    return vault
