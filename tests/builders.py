@@ -141,3 +141,19 @@ def resealed(vector_id: str, step: int = 0, *, plaintext: bytes | None = None, *
     compact = envelope.seal(new_header, plaintext, _test_private_key().public_key())
     digest = envelope.envelope_sha256(compact)
     return {**message, "action_id": new_header["action_id"], "envelope": compact, "envelope_sha256": digest}
+
+
+def waiting_for_an_advisory_lock(timeout: float = 5) -> bool:
+    """Whether some session is waiting for an advisory lock, within `timeout` seconds."""
+    import time
+
+    from django.db import connection
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            if cursor.fetchone()[0]:
+                return True
+        time.sleep(0.05)
+    return False

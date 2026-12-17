@@ -4,7 +4,6 @@ scenario vectors' expectations with identity-protocols' matcher."""
 import json
 import math
 import threading
-import time
 from datetime import timedelta
 
 import pytest
@@ -20,7 +19,17 @@ from identity_vault.matching import MatcherRefused, Score
 from identity_vault.matching.stub import StubPalmMatcher
 from identity_vault.worker import actions, attempts, intake, results
 from identity_vault.worker.context import Context
-from tests.builders import MESSAGE_ID, at, body, plaintext_of, resealed, run_step, scenario, seed_vault
+from tests.builders import (
+    MESSAGE_ID,
+    at,
+    body,
+    plaintext_of,
+    resealed,
+    run_step,
+    scenario,
+    seed_vault,
+    waiting_for_an_advisory_lock,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -385,15 +394,3 @@ def test_an_enrolment_and_its_parked_verify_racing_on_two_workers_both_resolve(
     rows = {row.action_type: row for row in InboxAction.objects.all()}
     assert rows["enroll"].status == "ok"
     assert (rows["verify"].state, rows["verify"].status) == ("final", "ok")
-
-
-def waiting_for_an_advisory_lock(timeout: float = 5) -> bool:
-    """Whether some session is waiting for an advisory lock, within `timeout` seconds."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
-            if cursor.fetchone()[0]:
-                return True
-        time.sleep(0.05)
-    return False
