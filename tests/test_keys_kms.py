@@ -406,6 +406,7 @@ def test_a_deployed_vault_gets_the_kms_provider():
             "VAULT_DB_PORT": "5432",
             "VAULT_DB_SSLROOTCERT": "/ca.pem",
             "VAULT_INBOX_QUEUE": "i",
+            "VAULT_INBOX_DLQ_QUEUE": "d",
             "VAULT_OUTBOX_QUEUE": "o",
             "VAULT_LOG_BUCKET": "b",
             **KMS_ROLE_SETTINGS,

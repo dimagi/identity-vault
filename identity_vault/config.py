@@ -21,6 +21,10 @@ No other wildcard is accepted: the value becomes an `ArnLike` condition on every
 statement, which can never be changed afterwards (`keys/policies.py`). So `role/*`, or a path-less
 pattern that some other role could match, would be fixed into every key.
 
+The action worker's limits (04 V1c, D51) are OPS6 values with defaults until they are set, in every
+environment: new vaults per rolling 24 hours (`VAULT_NEW_VAULTS_PER_DAY`), and scored verifies per
+vault key (`VAULT_VERIFY_LIMIT`) per window (`VAULT_VERIFY_WINDOW_HOURS`).
+
 A refusal is raised as a `ConfigError` naming the setting and a fixed problem, never a value.
 """
 
@@ -40,6 +44,7 @@ LOCAL_DEFAULTS = {
     "VAULT_DB_USER": "vault",
     "VAULT_DB_PASSWORD": "vault-local-only",
     "VAULT_INBOX_QUEUE": "vault-inbox",
+    "VAULT_INBOX_DLQ_QUEUE": "vault-inbox-dlq",
     "VAULT_OUTBOX_QUEUE": "vault-outbox",
     "VAULT_LOG_BUCKET": "vault-log",
 }
@@ -98,6 +103,25 @@ class KmsRoles:
         return f"arn:{self.partition}:iam::{self.account_id}:root"
 
 
+# The action worker's limits: (default, lowest, highest). The defaults are D51's; the bounds only
+# refuse a value that can't be meant.
+LIMITS = {
+    "VAULT_NEW_VAULTS_PER_DAY": (50, 0, 1000),
+    "VAULT_VERIFY_LIMIT": (20, 1, 10_000),
+    "VAULT_VERIFY_WINDOW_HOURS": (24, 1, 720),
+}
+
+
+@dataclass(frozen=True)
+class Limits:
+    """How many new vaults the vault creates per rolling 24 hours, and how many verifies of one vault
+    key it scores per window (04 V1c, D51)."""
+
+    new_vaults_per_day: int
+    verify_limit: int
+    verify_window_hours: int
+
+
 @dataclass(frozen=True)
 class VaultConfig:
     environment: str
@@ -106,9 +130,11 @@ class VaultConfig:
     local_key_dir: Path | None
     kms_roles: KmsRoles | None
     inbox_queue: str
+    inbox_dlq_queue: str
     outbox_queue: str
     log_bucket: str
     aws_endpoint_url: str | None
+    limits: Limits
 
     @property
     def is_local(self) -> bool:
@@ -168,9 +194,28 @@ def load(env: Mapping[str, str]) -> VaultConfig:
         else None,
         kms_roles=kms_roles,
         inbox_queue=require("VAULT_INBOX_QUEUE"),
+        inbox_dlq_queue=require("VAULT_INBOX_DLQ_QUEUE"),
         outbox_queue=require("VAULT_OUTBOX_QUEUE"),
         log_bucket=require("VAULT_LOG_BUCKET"),
         aws_endpoint_url=env.get("AWS_ENDPOINT_URL") or None,
+        limits=_limits(env),
+    )
+
+
+def _limits(env: Mapping[str, str]) -> Limits:
+    values = {}
+    for name, (default, lowest, highest) in LIMITS.items():
+        text = env.get(name)
+        if not text:
+            values[name] = default
+            continue
+        if not re.fullmatch(r"[0-9]{1,6}", text) or not lowest <= int(text) <= highest:
+            raise ConfigError(name, "invalid")
+        values[name] = int(text)
+    return Limits(
+        new_vaults_per_day=values["VAULT_NEW_VAULTS_PER_DAY"],
+        verify_limit=values["VAULT_VERIFY_LIMIT"],
+        verify_window_hours=values["VAULT_VERIFY_WINDOW_HOURS"],
     )
 
 

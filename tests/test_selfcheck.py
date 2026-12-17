@@ -1,6 +1,7 @@
 """`vault_selfcheck` against moto in-process and the compose database."""
 
 import dataclasses
+import json
 
 import pytest
 from django.core.management import call_command
@@ -12,7 +13,7 @@ from identity_vault.core.management.commands import vault_selfcheck
 
 pytestmark = pytest.mark.django_db
 
-ALL_CHECKS = ["database", "database_logging", "inbox_queue", "outbox_queue", "log_bucket", "keys"]
+ALL_CHECKS = ["database", "database_logging", "inbox_queue", "inbox_dlq_queue", "outbox_queue", "log_bucket", "keys"]
 
 
 @pytest.fixture
@@ -32,8 +33,20 @@ def test_setup_then_every_check_passes(local_vault, captured_logs):
     captured_logs.assert_clean()
 
 
+def test_setup_gives_the_inbox_its_redrive_policy(local_vault):
+    call_command("vault_selfcheck", setup_local=True)
+    sqs = aws.client("sqs")
+    inbox = sqs.get_queue_url(QueueName=local_vault.inbox_queue)["QueueUrl"]
+    dlq = sqs.get_queue_url(QueueName=local_vault.inbox_dlq_queue)["QueueUrl"]
+    policy = json.loads(
+        sqs.get_queue_attributes(QueueUrl=inbox, AttributeNames=["RedrivePolicy"])["Attributes"]["RedrivePolicy"]
+    )
+    dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    assert policy == {"deadLetterTargetArn": dlq_arn, "maxReceiveCount": vault_selfcheck.MAX_RECEIVE_COUNT}
+
+
 def test_a_missing_bucket_fails_the_check(local_vault, captured_logs):
-    for queue in (local_vault.inbox_queue, local_vault.outbox_queue):
+    for queue in (local_vault.inbox_queue, local_vault.inbox_dlq_queue, local_vault.outbox_queue):
         aws.client("sqs").create_queue(QueueName=queue)
     with pytest.raises(CommandError) as raised:
         call_command("vault_selfcheck")
