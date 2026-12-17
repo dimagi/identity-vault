@@ -43,8 +43,7 @@ make targets and compose set it.
 Keys:
 - `manage.py vault_create_keys <vault_id>` creates a vault's transport and at-rest keys, or confirms
   the ones it has. It logs the key ID and the public key's SHA-256. It runs `create_vault_keys`, the
-  key work of PersonalID's `create_vault` command (whose reply, `publish_transport_key`, also
-  publishes the key), and it is idempotent per vault.
+  key work of PersonalID's `create_vault` command, and it is idempotent per vault.
 - Locally the key provider is `local`, with keys in `.local-keys/`. In staging and production it is
   `kms`, which needs the roles its key policies name. The core stack (I1a, not yet written) will
   provide them:
